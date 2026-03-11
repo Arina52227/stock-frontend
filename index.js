@@ -12,13 +12,33 @@ const pool = new Pool({
   ssl: { rejectUnauthorized: false }
 });
 
-// Middleware
-app.use(express.static(path.join(__dirname, 'public')));
+// 2. Middleware для понимания JSON (должен быть в начале)
 app.use(express.json());
 
-// --- МАРШРУТЫ ДЛЯ ЖУРНАЛА ---
+// --- МАРШРУТЫ API (Должны быть ДО express.static) ---
 
-// 1. Получить список всех групп (для выпадающего списка)
+// 1. Получить ВСЕ оценки для таблицы (Исправленный запрос!)
+app.get('/api/all-grades', async (req, res) => {
+    try {
+        const query = `
+            SELECT 
+                s.fio AS student, 
+                l.lesson_date AS date, 
+                g.grade 
+            FROM grades g
+            JOIN students s ON g.id_student = s.id_student
+            JOIN lessons l ON g.id_lesson = l.id_lesson
+            ORDER BY l.lesson_date DESC
+        `;
+        const result = await pool.query(query);
+        res.json(result.rows);
+    } catch (err) {
+        console.error(err);
+        res.status(500).json({ error: 'Ошибка при получении оценок: ' + err.message });
+    }
+});
+
+// 2. Получить список всех групп
 app.get('/api/groups', async (req, res) => {
     try {
         const result = await pool.query('SELECT * FROM groups ORDER BY name');
@@ -28,7 +48,7 @@ app.get('/api/groups', async (req, res) => {
     }
 });
 
-// 2. Создать новый урок (Колонка: Дата, Номер пары, ДЗ, Примечание)
+// 3. Создать новый урок
 app.post('/api/lessons', async (req, res) => {
     const { id_teacher_assignments, lesson_date, lesson_number, homework, description } = req.body;
     try {
@@ -36,7 +56,6 @@ app.post('/api/lessons', async (req, res) => {
             INSERT INTO lessons (id_teacher_assignments, lesson_date, lesson_number, homework, description)
             VALUES ($1, $2, $3, $4, $5) 
             RETURNING *`;
-        // Если дата не передана (null), база сама подставит CURRENT_DATE благодаря DEFAULT
         const result = await pool.query(query, [id_teacher_assignments, lesson_date, lesson_number, homework, description]);
         res.status(201).json(result.rows[0]);
     } catch (err) {
@@ -44,11 +63,10 @@ app.post('/api/lessons', async (req, res) => {
     }
 });
 
-// 3. Выставить/изменить оценку или "нб" в клетке
+// 4. Выставить/изменить оценку
 app.post('/api/grades', async (req, res) => {
     const { id_student, id_lesson, grade } = req.body;
     try {
-        // Логика: если оценка для этого студента на этот урок уже есть - обновляем, если нет - создаем
         const query = `
             INSERT INTO grades (id_student, id_lesson, grade)
             VALUES ($1, $2, $3)
@@ -62,36 +80,25 @@ app.post('/api/grades', async (req, res) => {
     }
 });
 
-// 4. Счетчик часов (Выводит например "10 / 72")
+// 5. Статистика (счетчик часов)
 app.get('/api/stats/:assignmentId', async (req, res) => {
     const { assignmentId } = req.params;
     try {
-        // Считаем количество уроков
-        const lessonCountRes = await pool.query(
-            'SELECT COUNT(*) FROM lessons WHERE id_teacher_assignments = $1', 
-            [assignmentId]
-        );
-        // Получаем общий план часов из нагрузки
-        const totalHoursRes = await pool.query(
-            'SELECT total_hours FROM teacher_assignments WHERE id_teacher_assignments = $1',
-            [assignmentId]
-        );
+        const lessonCountRes = await pool.query('SELECT COUNT(*) FROM lessons WHERE id_teacher_assignments = $1', [assignmentId]);
+        const totalHoursRes = await pool.query('SELECT total_hours FROM teacher_assignments WHERE id_teacher_assignments = $1', [assignmentId]);
         
         const count = parseInt(lessonCountRes.rows[0].count);
-        const total = totalHoursRes.rows[0] ? totalHoursRes.rows[0].total_hours : 72;
-        const currentHours = count * 2; // 1 пара = 2 часа
-        
-        res.json({
-            current: currentHours,
-            total: total,
-            display: `${currentHours} / ${total}`
-        });
+        const total = totalHoursRes.rows[0] ? totalHoursRes.rows[0].total_hours : 0;
+        res.json({ current: count * 2, total: total, display: `${count * 2} / ${total}` });
     } catch (err) {
         res.status(500).json({ error: err.message });
     }
 });
 
-// 5. Тестовый маршрут проверки связи с БД
+// 6. Подключение статических файлов (HTML)
+app.use(express.static(path.join(__dirname, 'public')));
+
+// 7. Тестовый маршрут
 app.get('/test-db', async (req, res) => {
     try {
         const result = await pool.query('SELECT NOW()');
@@ -102,6 +109,5 @@ app.get('/test-db', async (req, res) => {
 });
 
 app.listen(PORT, () => {
-    console.log(`Сервер летит на порту ${PORT}`);
-    console.log(`Проверить базу: http://localhost:${PORT}/test-db`);
+    console.log(`🚀 Сервер летит на порту ${PORT}`);
 });
