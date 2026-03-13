@@ -21,8 +21,6 @@ async function importStudents() {
             return;
         }
 
-        console.log(`Лист найден: ${worksheet.name}. Строк в файле: ${worksheet.rowCount}`);
-
         for (let i = 2; i <= worksheet.rowCount; i++) {
             const row = worksheet.getRow(i);
             
@@ -35,7 +33,7 @@ async function importStudents() {
 
             if (!fio) continue; // Пропускаем пустые строки
 
-            console.log(` Загружаю: [${id_student}] ${fio} -> Группа: ${id_group}`);
+            console.log(`  [${id_student}] ${fio} ${id_group}`);
             
             await pool.query(
                 'INSERT INTO students (id_student, fio, login, password, id_group) VALUES ($1, $2, $3, $4, $5)',
@@ -43,12 +41,12 @@ async function importStudents() {
             );
         }
 
-        console.log('--- Импорт завершен ---');
+    
     } catch (err) {
         console.error('ПРОИЗОШЛА ОШИБКА:', err.message);
     } finally {
         await pool.end();
-        console.log('--- Подключение закрыто ---');
+      
     }
 }
 
