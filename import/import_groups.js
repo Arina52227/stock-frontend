@@ -8,7 +8,7 @@ const pool = new Pool({
 });
 
 async function importGroups() {
-    console.log('--- Старт импорта ГРУПП ---');
+
     try {
         const workbook = new ExcelJS.Workbook();
         await workbook.xlsx.readFile('./uploads/groups.xlsx'); 
@@ -26,7 +26,7 @@ async function importGroups() {
 
             if (!id_group) continue;
 
-            console.log(`🔹 Добавляю группу: ${id_group} `);
+            console.log(` ${id_group} `);
             
             await pool.query(
                 'INSERT INTO groups (id_group) VALUES ($1) ON CONFLICT (id_group) DO NOTHING',
@@ -34,9 +34,9 @@ async function importGroups() {
             );
         }
 
-        console.log('--- Группы успешно загружены! ---');
+
     } catch (err) {
-        console.error('❌ ОШИБКА:', err.message);
+        console.error('ОШИБКА:', err.message);
     } finally {
         await pool.end();
     }

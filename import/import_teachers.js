@@ -8,56 +8,84 @@ const pool = new Pool({
 });
 
 async function importTeachers() {
-   
+  
+
     try {
         const workbook = new ExcelJS.Workbook();
-        // Путь к файлу (проверь, что он лежит в папке uploads)
-        await workbook.xlsx.readFile('./uploads/teachers.xlsx'); 
-        
+        await workbook.xlsx.readFile('./uploads/teachers.xlsx');
+
         const worksheet = workbook.getWorksheet(1) || workbook.worksheets[0];
-        console.log(`Лист: ${worksheet.name}, Строк: ${worksheet.rowCount}`);
-
-        for (let i = 2; i <= worksheet.rowCount; i++) {
-            const row = worksheet.getRow(i);
-            
-            // Считываем данные по колонкам со скриншота:
-            const rawId = row.getCell(1).value;  // Колонка A (ID)
-            const fio = row.getCell(2).text ? row.getCell(2).text.trim() : null; // Колонка B (ФИО)
-            const login = row.getCell(3).text ? row.getCell(3).text.trim() : null; // Колонка C (Логин)
-            const password = row.getCell(4).text ? row.getCell(4).text.trim() : null; // Колонка D (Пароль)
-
-            const id_teacher = parseInt(rawId);
-
-            // Проверка на пустые строки
-            if (!fio || isNaN(id_teacher)) {
-                continue; 
-            }
-
-            console.log(` ${i}: ID=${id_teacher}, ФИО=${fio}`);
-
-            try {
-                await pool.query(
-                    `INSERT INTO teachers (id_teacher, fio, login, password) 
-                     VALUES ($1, $2, $3, $4) 
-                     ON CONFLICT (id_teacher) DO UPDATE SET fio = EXCLUDED.fio`,
-                    [id_teacher, fio, login, password]
-                );
-                console.log(`   ${fio}`);
-            } catch (err) {
-                console.error(`   ❌ Ошибка в базе на строке ${i}: ${err.message}`);
-            }
-        }
 
        
 
+        for (let i = 2; i <= worksheet.rowCount; i++) {
+            const row = worksheet.getRow(i);
+
+            const id_teacher = row.getCell(1).value
+                ? Number(row.getCell(1).value)
+                : null;
+
+            const id_user = row.getCell(2).value
+                ? Number(row.getCell(2).value)
+                : null;
+
+            const surname = row.getCell(3).value
+                ? row.getCell(3).value.toString().trim()
+                : null;
+
+            const name = row.getCell(4).value
+                ? row.getCell(4).value.toString().trim()
+                : null;
+
+            const patronymic = row.getCell(5).value
+                ? row.getCell(5).value.toString().trim()
+                : null;
+
+            if (!id_teacher || !id_user || !surname || !name || !patronymic) {
+                console.log(` ${i}: не заполнены обязательные поля`);
+                continue;
+            }
+
+            const userCheck = await pool.query(
+                'SELECT id_user, role FROM users WHERE id_user = $1',
+                [id_user]
+            );
+
+            if (userCheck.rowCount === 0) {
+                console.log(`${i}: user с id_user=${id_user} не найден`);
+                continue;
+            }
+
+            if (userCheck.rows[0].role !== 'teacher') {
+                console.log(` ${i}: user с id_user=${id_user} имеет роль "${userCheck.rows[0].role}", а нужна "teacher"`);
+                continue;
+            }
+
+            console.log(`id_teacher=${id_teacher}, id_user=${id_user}, ${surname} ${name} ${patronymic}`);
+
+            await pool.query(
+                `
+                INSERT INTO teachers (id_teacher, id_user, surname, name, patronymic)
+                VALUES ($1, $2, $3, $4, $5)
+                ON CONFLICT (id_teacher) DO NOTHING
+                `,
+                [id_teacher, id_user, surname, name, patronymic]
+            );
+        }
+
+        await pool.query(`
+            SELECT setval(
+                pg_get_serial_sequence('teachers', 'id_teacher'),
+                (SELECT COALESCE(MAX(id_teacher), 1) FROM teachers)
+            );
+        `);
+
+   
     } catch (err) {
-        console.error('--- ❌ КРИТИЧЕСКАЯ ОШИБКА ---');
-        console.error(err.message);
+        console.error('ОШИБКА:', err.message);
     } finally {
         await pool.end();
-        
     }
 }
 
-// Запуск
 importTeachers();
