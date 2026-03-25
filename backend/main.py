@@ -1,34 +1,42 @@
 from pathlib import Path
-
+from datetime import datetime, timedelta
+import subprocess
+import sys
 import joblib
 import pandas as pd
+import requests
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
+
+
 
 app = FastAPI(title="Stock ML API")
 
 MODEL_PATH = Path("ml/model.pkl")
 DATA_DIR = Path("data")
+DAYS_BACK = 400
 
 AVAILABLE_TICKERS = [
-    "SBER","GAZP","VTBR","LKOH","ROSN","NVTK","MGNT","MOEX","CHMF","ALRS",
-    "GMKN","RUAL","PLZL","AFLT","PHOR","IRAO","TATN","SNGS","MTSS","YDEX",
-
-    "MAGN","HYDR","FEES","OGKB","TGKA","LSRG","PIKK","MRKP","MRKC",
-    "MRKV","MRKZ","MRKS","MRKU","MRKY",
-
-    "BANEP","BANE","TRNFP","TRNFP_p","AKRN","APTK","BSPB","CBOM","RNFT","ENPG",
-    "ELFV","KMAZ","KAZT","KAZTP","KLSB","KRKN","KRKNP","KROT",
-
-    "KROTP","LSNG","LSNGP","MFGS","MFGSP","MSRS","MSNG",
-    "NLMK","NKNC","NKNCP","NMTP","NSVZ","OKEY","OMZZP","PRMB",
-
-    "QIWI","RASP","RTKM","RTKMP","SFIN","SIBN","SNGSP","STSB","STSBP","SVAV",
-    "TGKN","TTLK","UGLD","USBN","UWGN","VGSB","VGSBP"
+    "SBER", "GAZP", "VTBR", "LKOH", "ROSN", "NVTK", "MGNT", "MOEX", "CHMF", "ALRS",
+    "GMKN", "RUAL", "PLZL", "AFLT", "PHOR", "IRAO", "TATN", "SNGS", "MTSS", "YDEX",
+    "MAGN", "HYDR", "FEES", "OGKB", "TGKA", "LSRG", "PIKK", "MRKP", "MRKC",
+    "MRKV", "MRKZ", "MRKS", "MRKU", "MRKY",
+    "BANEP", "BANE", "TRNFP", "TRNFP_p", "AKRN", "APTK", "BSPB", "CBOM", "RNFT", "ENPG",
+    "ELFV", "KMAZ", "KAZT", "KAZTP", "KLSB", "KRKN", "KRKNP", "KROT",
+    "KROTP", "LSNG", "LSNGP", "MFGS", "MFGSP", "MSRS", "MSNG",
+    "NLMK", "NKNC", "NKNCP", "NMTP", "NSVZ", "OKEY", "OMZZP", "PRMB",
+    "QIWI", "RASP", "RTKM", "RTKMP", "SFIN", "SIBN", "SNGSP", "STSB", "STSBP", "SVAV",
+    "TGKN", "TTLK", "UGLD", "USBN", "UWGN", "VGSB", "VGSBP"
 ]
+
+if not MODEL_PATH.exists():
+    raise RuntimeError("Файл модели не найден, необходимо обучить модель")
 
 model = joblib.load(MODEL_PATH)
 
+def reload_model():
+    global model
+    model = joblib.load(MODEL_PATH)
 
 class StockFeatures(BaseModel):
     return_7d: float
@@ -64,6 +72,82 @@ def validate_ticker(ticker: str) -> str:
             detail=f"Тикер {ticker} не поддерживается. Доступные: {', '.join(AVAILABLE_TICKERS)}"
         )
     return ticker
+
+
+def fetch_moex_candles(ticker: str, days_back: int = DAYS_BACK):
+    today = datetime.today().date()
+    from_date = today - timedelta(days=days_back)
+
+    url = (
+        f"https://iss.moex.com/iss/engines/stock/markets/shares/"
+        f"securities/{ticker}/candles.json"
+    )
+
+    params = {
+        "from": from_date.strftime("%Y-%m-%d"),
+        "till": today.strftime("%Y-%m-%d"),
+        "interval": 24,
+        "start": 0,
+    }
+
+    response = requests.get(url, params=params, timeout=30)
+    response.raise_for_status()
+    data = response.json()
+
+    candles = data.get("candles", {})
+    rows = candles.get("data", [])
+    columns = candles.get("columns", [])
+
+    if not rows or not columns:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Данные MOEX по тикеру {ticker} не найдены"
+        )
+
+    df = pd.DataFrame(rows, columns=columns)
+
+    needed_columns = ["begin", "open", "high", "low", "close", "volume"]
+    missing = [col for col in needed_columns if col not in df.columns]
+    if missing:
+        raise HTTPException(
+            status_code=500,
+            detail=f"У {ticker} отсутствуют колонки: {missing}"
+        )
+
+    df = df[needed_columns].copy()
+    df.rename(columns={"begin": "date"}, inplace=True)
+
+    df["date"] = pd.to_datetime(df["date"]).dt.date
+
+    for col in ["open", "high", "low", "close", "volume"]:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    df = df.dropna().sort_values("date").reset_index(drop=True)
+
+    if df.empty:
+        raise HTTPException(
+            status_code=404,
+            detail=f"После очистки данных для {ticker} не осталось строк"
+        )
+
+    return df
+
+
+def refresh_ticker_data(ticker: str):
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+    df = fetch_moex_candles(ticker)
+    file_path = DATA_DIR / f"{ticker}.csv"
+    df.to_csv(file_path, index=False)
+
+    return {
+        
+        "ticker": ticker,
+        "rows_saved": len(df),
+        "file_path": str(file_path),
+        "last_date": str(df.iloc[-1]["date"]),
+        
+    }
 
 
 def calculate_features_from_csv(ticker: str):
@@ -113,6 +197,39 @@ def calculate_features_from_csv(ticker: str):
     }
 
 
+def load_history_from_csv(ticker: str, limit: int = 100):
+    file_path = DATA_DIR / f"{ticker}.csv"
+
+    if not file_path.exists():
+        raise HTTPException(status_code=404, detail=f"Файл для тикера {ticker} не найден")
+
+    df = pd.read_csv(file_path)
+
+    if df.empty:
+        raise HTTPException(status_code=400, detail=f"Файл {ticker}.csv пустой")
+
+    df["date"] = pd.to_datetime(df["date"])
+    df = df.sort_values("date").reset_index(drop=True)
+
+    if limit > 0:
+        df = df.tail(limit)
+
+    records = []
+    for _, row in df.iterrows():
+        records.append(
+            {
+                "date": str(row["date"].date()),
+                "open": float(row["open"]),
+                "high": float(row["high"]),
+                "low": float(row["low"]),
+                "close": float(row["close"]),
+                "volume": float(row["volume"]),
+            }
+        )
+
+    return records
+
+
 def predict_by_features(features: dict) -> int:
     input_df = pd.DataFrame(
         [
@@ -138,6 +255,78 @@ def root():
 @app.get("/tickers")
 def get_tickers():
     return {"tickers": AVAILABLE_TICKERS}
+
+
+@app.post("/refresh-data/{ticker}")
+def refresh_data_by_ticker(ticker: str):
+    ticker = validate_ticker(ticker)
+    result = refresh_ticker_data(ticker)
+
+    return {
+        "message": f"Данные по {ticker} обновлены",
+        "result": result,
+    }
+
+
+@app.post("/refresh-data")
+def refresh_all_data():
+    results = []
+    errors = []
+
+    for ticker in AVAILABLE_TICKERS:
+        try:
+            result = refresh_ticker_data(ticker)
+            results.append(result)
+        except Exception as e:
+            errors.append(
+                {
+                    "ticker": ticker,
+                    "error": str(e),
+                }
+            )
+
+    return {
+        "message": "Обновление завершено",
+        "updated_count": len(results),
+        "error_count": len(errors),
+        "updated": results,
+        "errors": errors,
+    }
+
+@app.post("/retrain-model")
+def retrain_model():
+    try:
+        prepare_result = subprocess.run(
+            [sys.executable, "ml/prepare_dataset.py"],
+            capture_output=True,
+            text=True,
+            check=True
+        )
+
+        train_result = subprocess.run(
+            [sys.executable, "ml/train_model.py"],
+            capture_output=True,
+            text=True,
+            check=True
+        )
+
+        reload_model()
+
+        return {
+            "message": "Успешно",
+            "prepare_dataset_output": prepare_result.stdout,
+            "train_model_output": train_result.stdout,
+        }
+
+    except subprocess.CalledProcessError as e:
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "message": "Ошибка",
+                "stdout": e.stdout,
+                "stderr": e.stderr,
+            }
+        )
 
 
 @app.post("/predict")
@@ -168,6 +357,18 @@ def get_features_by_ticker(ticker: str):
     return {
         "ticker": ticker,
         "features": features,
+    }
+
+
+@app.get("/history/{ticker}")
+def get_history_by_ticker(ticker: str, limit: int = 100):
+    ticker = validate_ticker(ticker)
+    history = load_history_from_csv(ticker, limit)
+
+    return {
+        "ticker": ticker,
+        "count": len(history),
+        "history": history,
     }
 
 

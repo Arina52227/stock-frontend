@@ -18,12 +18,35 @@ TICKERS = [
 ]
 
 def classify(row):
-    if row["return_30d"] > 0.05 and row["volatility_30d"] < 0.03:
-        return 2  # привлекательная
-    elif row["return_30d"] < -0.05 or row["volatility_30d"] > 0.05:
-        return 0  # рискованная
-    else:
-        return 1  # нейтральная
+    # 0 — высокий риск
+    if (
+        row["return_30d"] < -0.08
+        or row["volatility_30d"] > 0.05
+        or row["max_drawdown_90d"] < -0.15
+    ):
+        return 0
+
+    # 1 — слабая позиция
+    if (
+        -0.08 <= row["return_30d"] < 0
+        or row["price_to_ma30"] < 1
+    ):
+        return 1
+
+    # 3 — сильный сигнал
+    if (
+        row["return_30d"] >= 0.08
+        and row["return_90d"] >= 0.12
+        and row["volatility_30d"] < 0.03
+        and row["price_to_ma30"] > 1
+        and row["price_to_ma90"] > 1
+        and row["max_drawdown_90d"] > -0.10
+        and row["sharpe_like_30d"] > 1.0
+    ):
+        return 3
+
+    # 2 — умеренный потенциал
+    return 2
 
 
 def main():
@@ -33,44 +56,50 @@ def main():
         file_path = f"data/{ticker}.csv"
 
         if not os.path.exists(file_path):
-            print(f"{ticker}: файл не найден, пропускаем")
             continue
 
         df = pd.read_csv(file_path)
 
         if df.empty:
-            print(f"{ticker}: пустой файл, пропускаем")
             continue
 
         df["ticker"] = ticker
         df["date"] = pd.to_datetime(df["date"])
         df = df.sort_values("date").reset_index(drop=True)
 
-        # Базовые признаки
-        df["return_7d"] = df["close"].pct_change(periods=7)
-        df["return_14d"] = df["close"].pct_change(periods=14)
-        df["return_30d"] = df["close"].pct_change(periods=30)
+        # БАЗОВЫЕ ПРИЗНАКИ (ВСЕ ВНУТРИ ЦИКЛА!)
+        df["return_7d"] = df["close"].pct_change(7)
+        df["return_14d"] = df["close"].pct_change(14)
+        df["return_30d"] = df["close"].pct_change(30)
+        df["return_90d"] = df["close"].pct_change(90)
 
         df["daily_return"] = df["close"].pct_change()
-        df["volatility_30d"] = df["daily_return"].rolling(window=30).std()
+        df["volatility_30d"] = df["daily_return"].rolling(30).std()
 
-        # Дополнительные признаки
-        df["ma_7"] = df["close"].rolling(window=7).mean()
-        df["ma_30"] = df["close"].rolling(window=30).mean()
-        df["avg_volume_30d"] = df["volume"].rolling(window=30).mean()
+        df["ma_30"] = df["close"].rolling(30).mean()
+        df["ma_90"] = df["close"].rolling(90).mean()
+
+        df["avg_volume_30d"] = df["volume"].rolling(30).mean()
+
         df["price_to_ma30"] = df["close"] / df["ma_30"]
+        df["price_to_ma90"] = df["close"] / df["ma_90"]
 
-        # Целевая переменная
+        rolling_max_90 = df["close"].rolling(window=90).max()
+        df["max_drawdown_90d"] = (df["close"] - rolling_max_90) / rolling_max_90
+
+        df["sharpe_like_30d"] = df["return_30d"] / df["volatility_30d"]
+
+        # КЛАСС
         df["class"] = df.apply(classify, axis=1)
 
         all_data.append(df)
-
+    # объединяем все данные
     if not all_data:
-        raise ValueError("Нет данных для объединения")
+        print("Нет данных для объединения")
+        return
 
-    final_df = pd.concat(all_data, ignore_index=True)
+    final_df = pd.concat(all_data)
 
-    # Удаляем строки, где не хватает данных для признаков
     final_df = final_df.dropna().reset_index(drop=True)
 
     final_df.to_csv("data/final_dataset.csv", index=False)
@@ -78,6 +107,7 @@ def main():
     print("Размер датасета:", final_df.shape)
     print("\nРаспределение классов:")
     print(final_df["class"].value_counts().sort_index())
+
     print("\nПоследние строки:")
     print(
         final_df[
@@ -88,13 +118,50 @@ def main():
                 "return_7d",
                 "return_14d",
                 "return_30d",
+                "return_90d",
                 "volatility_30d",
                 "price_to_ma30",
+                "price_to_ma90",
+                "max_drawdown_90d",
+                "sharpe_like_30d",
+                "class",
+            ]
+        ].tail()
+    )    # объединяем все данные
+    if not all_data:
+        print("Нет данных для объединения")
+        return
+
+    final_df = pd.concat(all_data)
+
+    final_df = final_df.dropna().reset_index(drop=True)
+
+    final_df.to_csv("data/final_dataset.csv", index=False)
+
+    print("Размер датасета:", final_df.shape)
+    print("\nРаспределение классов:")
+    print(final_df["class"].value_counts().sort_index())
+
+    print("\nПоследние строки:")
+    print(
+        final_df[
+            [
+                "ticker",
+                "date",
+                "close",
+                "return_7d",
+                "return_14d",
+                "return_30d",
+                "return_90d",
+                "volatility_30d",
+                "price_to_ma30",
+                "price_to_ma90",
+                "max_drawdown_90d",
+                "sharpe_like_30d",
                 "class",
             ]
         ].tail()
     )
-
 
 if __name__ == "__main__":
     main()
