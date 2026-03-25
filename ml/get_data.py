@@ -5,18 +5,21 @@ import pandas as pd
 import requests
 
 TICKERS = [
-    "SBER",
-    "GAZP",
-    "VTBR",
-    "LKOH",
-    "ROSN",
-    "NVTK",
-    "MGNT",
-    "MOEX",
-    "CHMF",
-    "ALRS",
-]
+    "SBER","GAZP","VTBR","LKOH","ROSN","NVTK","MGNT","MOEX","CHMF","ALRS",
+    "GMKN","RUAL","PLZL","AFLT","PHOR","IRAO","TATN","SNGS","MTSS","YDEX",
 
+    "MAGN","HYDR","FEES","OGKB","TGKA","LSRG","PIKK","MRKP","MRKC",
+    "MRKV","MRKZ","MRKS","MRKU","MRKY",
+
+    "BANEP","BANE","TRNFP","TRNFP_p","AKRN","APTK","BSPB","CBOM","RNFT","ENPG",
+    "ELFV","KMAZ","KAZT","KAZTP","KLSB","KRKN","KRKNP","KROT",
+
+    "KROTP","LSNG","LSNGP","MFGS","MFGSP","MSRS","MSNG",
+    "NLMK","NKNC","NKNCP","NMTP","NSVZ","OKEY","OMZZP","PRMB",
+
+    "QIWI","RASP","RTKM","RTKMP","SFIN","SIBN","SNGSP","STSB","STSBP","SVAV",
+    "TGKN","TTLK","UGLD","USBN","UWGN","VGSB","VGSBP"
+]
 DAYS_BACK = 400
 
 
