@@ -7,11 +7,15 @@ import pandas as pd
 import requests
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
-
-
+from backend.database import engine, SessionLocal
+from backend.models import Base
+import backend.models
+import random
+from backend.sms_service import send_sms_code, normalize_phone
+from backend.models import Base, PredictionHistory, User, LoginCode
 
 app = FastAPI(title="Stock ML API")
-
+Base.metadata.create_all(bind=engine)
 MODEL_PATH = Path("ml/model.pkl")
 DATA_DIR = Path("data")
 DAYS_BACK = 400
@@ -45,6 +49,13 @@ class StockFeatures(BaseModel):
     price_to_ma30: float
     avg_volume_30d: float
 
+class PhoneRequest(BaseModel):
+    phone: str
+
+
+class VerifyCodeRequest(BaseModel):
+    phone: str
+    code: str
 
 def decode_class(class_id: int) -> str:
     mapping = {
@@ -73,6 +84,20 @@ def validate_ticker(ticker: str) -> str:
         )
     return ticker
 
+def generate_verification_code() -> str:
+    return str(random.randint(100000, 999999))
+
+
+def get_or_create_user_by_phone(db, phone: str) -> User:
+    user = db.query(User).filter(User.phone == phone).first()
+    if user:
+        return user
+
+    user = User(phone=phone)
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    return user
 
 def fetch_moex_candles(ticker: str, days_back: int = DAYS_BACK):
     today = datetime.today().date()
@@ -255,6 +280,76 @@ def root():
 @app.get("/tickers")
 def get_tickers():
     return {"tickers": AVAILABLE_TICKERS}
+
+@app.post("/auth/request-code")
+def request_code(payload: PhoneRequest):
+    db = SessionLocal()
+    try:
+        phone = normalize_phone(payload.phone)
+        user = get_or_create_user_by_phone(db, phone)
+
+        code = generate_verification_code()
+        expires_at = datetime.utcnow() + timedelta(minutes=5)
+
+        login_code = LoginCode(
+            user_id=user.id,
+            code=code,
+            expires_at=expires_at,
+            is_used=False,
+        )
+
+        db.add(login_code)
+        db.commit()
+
+        sms_result = send_sms_code(phone, code)
+
+        return {
+            "message": "Код отправлен",
+            "phone": phone,
+            "sms_provider_response": sms_result,
+        }
+    finally:
+        db.close()
+
+
+
+@app.post("/auth/verify-code")
+def verify_code(payload: VerifyCodeRequest):
+    db = SessionLocal()
+    try:
+        phone = normalize_phone(payload.phone)
+
+        user = db.query(User).filter(User.phone == phone).first()
+        if not user:
+            raise HTTPException(status_code=404, detail="Пользователь не найден")
+
+        login_code = (
+            db.query(LoginCode)
+            .filter(
+                LoginCode.user_id == user.id,
+                LoginCode.code == payload.code,
+                LoginCode.is_used == False,
+            )
+            .order_by(LoginCode.id.desc())
+            .first()
+        )
+
+        if not login_code:
+            raise HTTPException(status_code=400, detail="Неверный код")
+
+        if datetime.utcnow() > login_code.expires_at:
+            raise HTTPException(status_code=400, detail="Срок действия кода истёк")
+
+        login_code.is_used = True
+        db.commit()
+
+        return {
+            "message": "Авторизация подтверждена",
+            "user_id": user.id,
+            "phone": user.phone,
+        }
+    finally:
+        db.close()
 
 
 @app.post("/refresh-data/{ticker}")
