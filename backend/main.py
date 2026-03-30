@@ -2,17 +2,27 @@ from pathlib import Path
 from datetime import datetime, timedelta
 import subprocess
 import sys
+import random
+
 import joblib
 import pandas as pd
 import requests
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Depends
+from fastapi.security import OAuth2PasswordBearer
+from jose import JWTError, jwt
 from pydantic import BaseModel
+from passlib.context import CryptContext
+
 from backend.database import engine, SessionLocal
-from backend.models import Base
+from backend.models import Base, PredictionHistory, User, PasswordResetCode
 import backend.models
-import random
-from backend.sms_service import send_sms_code, normalize_phone
-from backend.models import Base, PredictionHistory, User, LoginCode
+from backend.email_service import send_reset_code_email
+
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+
+SECRET_KEY = "super_secret_key_change_me_123456789"
+ALGORITHM = "HS256"
+ACCESS_TOKEN_EXPIRE_MINUTES = 60
 
 app = FastAPI(title="Stock ML API")
 Base.metadata.create_all(bind=engine)
@@ -38,6 +48,52 @@ if not MODEL_PATH.exists():
 
 model = joblib.load(MODEL_PATH)
 
+
+
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/login")
+
+def generate_code():
+    return str(random.randint(100000, 999999))
+
+def create_access_token(data: dict, expires_delta: timedelta | None = None):
+    to_encode = data.copy()
+
+    if expires_delta:
+        expire = datetime.utcnow() + expires_delta
+    else:
+        expire = datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+
+    to_encode.update({"exp": expire})
+    encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+    return encoded_jwt
+
+
+def get_current_user(token: str = Depends(oauth2_scheme)):
+    credentials_exception = HTTPException(
+        status_code=401,
+        detail="Не удалось проверить токен",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        user_id: str | None = payload.get("sub")
+
+        if user_id is None:
+            raise credentials_exception
+
+    except JWTError:
+        raise credentials_exception
+
+    db = SessionLocal()
+    try:
+        user = db.query(User).filter(User.id == int(user_id)).first()
+        if user is None:
+            raise credentials_exception
+        return user
+    finally:
+        db.close()
+
 def reload_model():
     global model
     model = joblib.load(MODEL_PATH)
@@ -49,13 +105,36 @@ class StockFeatures(BaseModel):
     price_to_ma30: float
     avg_volume_30d: float
 
-class PhoneRequest(BaseModel):
-    phone: str
+
+class RegisterRequest(BaseModel):
+    full_name: str
+    username: str
+    email: str
+    password: str
+    confirm_password: str
 
 
-class VerifyCodeRequest(BaseModel):
-    phone: str
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+class ChangePasswordRequest(BaseModel):
+    username: str
+    current_password: str
+    new_password: str
+    confirm_new_password: str
+
+
+class RequestPasswordResetRequest(BaseModel):
+    email: str
+
+
+class ResetPasswordRequest(BaseModel):
+    email: str
     code: str
+    new_password: str
+    confirm_new_password: str
 
 def decode_class(class_id: int) -> str:
     mapping = {
@@ -281,75 +360,46 @@ def root():
 def get_tickers():
     return {"tickers": AVAILABLE_TICKERS}
 
-@app.post("/auth/request-code")
-def request_code(payload: PhoneRequest):
+@app.post("/auth/login")
+def login(payload: LoginRequest):
     db = SessionLocal()
     try:
-        phone = normalize_phone(payload.phone)
-        user = get_or_create_user_by_phone(db, phone)
-
-        code = generate_verification_code()
-        expires_at = datetime.utcnow() + timedelta(minutes=5)
-
-        login_code = LoginCode(
-            user_id=user.id,
-            code=code,
-            expires_at=expires_at,
-            is_used=False,
-        )
-
-        db.add(login_code)
-        db.commit()
-
-        sms_result = send_sms_code(phone, code)
-
-        return {
-            "message": "Код отправлен",
-            "phone": phone,
-            "sms_provider_response": sms_result,
-        }
-    finally:
-        db.close()
-
-
-
-@app.post("/auth/verify-code")
-def verify_code(payload: VerifyCodeRequest):
-    db = SessionLocal()
-    try:
-        phone = normalize_phone(payload.phone)
-
-        user = db.query(User).filter(User.phone == phone).first()
+        user = db.query(User).filter(User.username == payload.username).first()
         if not user:
             raise HTTPException(status_code=404, detail="Пользователь не найден")
 
-        login_code = (
-            db.query(LoginCode)
-            .filter(
-                LoginCode.user_id == user.id,
-                LoginCode.code == payload.code,
-                LoginCode.is_used == False,
-            )
-            .order_by(LoginCode.id.desc())
-            .first()
-        )
+        if not verify_password(payload.password, user.password_hash):
+            raise HTTPException(status_code=400, detail="Неверный пароль")
 
-        if not login_code:
-            raise HTTPException(status_code=400, detail="Неверный код")
-
-        if datetime.utcnow() > login_code.expires_at:
-            raise HTTPException(status_code=400, detail="Срок действия кода истёк")
-
-        login_code.is_used = True
+        user.last_login_at = datetime.utcnow()
         db.commit()
 
+        access_token = create_access_token(
+            data={"sub": str(user.id)},
+            expires_delta=timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES),
+        )
+
         return {
-            "message": "Авторизация подтверждена",
+            "message": "Вход выполнен успешно",
+            "access_token": access_token,
+            "token_type": "bearer",
             "user_id": user.id,
-            "phone": user.phone,
+            "username": user.username,
+            "last_login_at": user.last_login_at.isoformat() if user.last_login_at else None,
         }
     finally:
         db.close()
+
+
+@app.get("/auth/me")
+def get_me(current_user: User = Depends(get_current_user)):
+    return {
+        "id": current_user.id,
+        "full_name": current_user.full_name,
+        "username": current_user.username,
+        "email": current_user.email,
+        "last_login_at": current_user.last_login_at.isoformat() if current_user.last_login_at else None,
+    }
 
 
 @app.post("/refresh-data/{ticker}")
@@ -480,3 +530,78 @@ def predict_from_ticker(ticker: str):
         "class_name": decode_class(class_id),
         "recommendation": get_recommendation(class_id),
     }
+
+@app.get("/test-email")
+def test_email():
+    return send_reset_code_email("lumiiere@mail.ru", "123456")
+
+@app.post("/auth/request-password-reset")
+def request_password_reset(payload: RequestPasswordResetRequest):
+    db = SessionLocal()
+    try:
+        user = db.query(User).filter(User.email == payload.email).first()
+
+        if not user:
+            raise HTTPException(status_code=404, detail="Пользователь не найден")
+
+        code = generate_code()
+        expires_at = datetime.utcnow() + timedelta(minutes=5)
+
+        reset_code = PasswordResetCode(
+            user_id=user.id,
+            code=code,
+            expires_at=expires_at,
+            is_used=False
+        )
+
+        db.add(reset_code)
+        db.commit()
+
+        # отправка email
+        send_reset_code_email(user.email, code)
+
+        return {"message": "Код отправлен на email"}
+    finally:
+        db.close()
+
+
+@app.post("/auth/reset-password")
+def reset_password(payload: ResetPasswordRequest):
+    db = SessionLocal()
+    try:
+        user = db.query(User).filter(User.email == payload.email).first()
+
+        if not user:
+            raise HTTPException(status_code=404, detail="Пользователь не найден")
+
+        if payload.new_password != payload.confirm_new_password:
+            raise HTTPException(status_code=400, detail="Пароли не совпадают")
+
+        reset_code = (
+            db.query(PasswordResetCode)
+            .filter(
+                PasswordResetCode.user_id == user.id,
+                PasswordResetCode.code == payload.code,
+                PasswordResetCode.is_used == False
+            )
+            .order_by(PasswordResetCode.id.desc())
+            .first()
+        )
+
+        if not reset_code:
+            raise HTTPException(status_code=400, detail="Неверный код")
+
+        if datetime.utcnow() > reset_code.expires_at:
+            raise HTTPException(status_code=400, detail="Код истёк")
+
+        # помечаем код использованным
+        reset_code.is_used = True
+
+        # меняем пароль
+        user.password_hash = hash_password(payload.new_password)
+
+        db.commit()
+
+        return {"message": "Пароль успешно восстановлен"}
+    finally:
+        db.close()

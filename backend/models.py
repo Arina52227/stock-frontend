@@ -5,29 +5,31 @@ from sqlalchemy.orm import relationship
 
 from backend.database import Base
 
-
 class User(Base):
     __tablename__ = "users"
 
     id = Column(Integer, primary_key=True, index=True)
-    phone = Column(String, unique=True, nullable=False, index=True)
+    full_name = Column(String, nullable=False)
+    username = Column(String, unique=True, nullable=False, index=True)
+    email = Column(String, unique=True, nullable=False, index=True)
+    password_hash = Column(String, nullable=False)
+    last_login_at = Column(DateTime, nullable=True)
 
-    login_codes = relationship("LoginCode", back_populates="user", cascade="all, delete-orphan")
     portfolios = relationship("Portfolio", back_populates="user", cascade="all, delete-orphan")
     predictions = relationship("PredictionHistory", back_populates="user")
+    reset_codes = relationship("PasswordResetCode", back_populates="user", cascade="all, delete-orphan")
 
 
-class LoginCode(Base):
-    __tablename__ = "login_codes"
+class PasswordResetCode(Base):
+    __tablename__ = "password_reset_codes"
 
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
-
     code = Column(String, nullable=False)
     expires_at = Column(DateTime, nullable=False)
     is_used = Column(Boolean, default=False, nullable=False)
 
-    user = relationship("User", back_populates="login_codes")
+    user = relationship("User", back_populates="reset_codes")
 
 
 class Portfolio(Base):
