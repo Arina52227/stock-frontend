@@ -1,10 +1,13 @@
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import Column, Integer, String, Float, DateTime, ForeignKey, Boolean, Text
 from sqlalchemy.orm import relationship
 
 from backend.database import Base
 
+def moscow_now():
+    return datetime.now(ZoneInfo("Europe/Moscow"))
 class User(Base):
     __tablename__ = "users"
 
@@ -43,6 +46,7 @@ class Portfolio(Base):
     user = relationship("User", back_populates="portfolios")
     assets = relationship("PortfolioAsset", back_populates="portfolio", cascade="all, delete-orphan")
     predictions = relationship("PredictionHistory", back_populates="portfolio")
+    created_at = Column(DateTime, default=moscow_now, nullable=False)
 
 
 class PortfolioAsset(Base):
@@ -73,7 +77,7 @@ class PredictionHistory(Base):
     recommendation = Column(Text, nullable=False)
     confidence = Column(Float, nullable=False)
 
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    created_at = Column(DateTime, default=moscow_now, nullable=False)
 
     user = relationship("User", back_populates="predictions")
     portfolio = relationship("Portfolio", back_populates="predictions")
@@ -88,4 +92,4 @@ class RetrainHistory(Base):
     dataset_size = Column(Integer, nullable=True)
     notes = Column(Text, nullable=True)
 
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    created_at = Column(DateTime, default=moscow_now, nullable=False)

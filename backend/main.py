@@ -8,17 +8,18 @@ import joblib
 import pandas as pd
 import requests
 from fastapi import FastAPI, HTTPException, Depends
-from fastapi.security import OAuth2PasswordBearer
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from jose import JWTError, jwt
 from pydantic import BaseModel
 from passlib.context import CryptContext
-
+from backend.models import Base, PredictionHistory, User, PasswordResetCode, Portfolio, PortfolioAsset
 from backend.database import engine, SessionLocal
-from backend.models import Base, PredictionHistory, User, PasswordResetCode
+from datetime import datetime
+from zoneinfo import ZoneInfo
 import backend.models
 from backend.email_service import send_reset_code_email
 
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+
 
 SECRET_KEY = "super_secret_key_change_me_123456789"
 ALGORITHM = "HS256"
@@ -50,7 +51,19 @@ model = joblib.load(MODEL_PATH)
 
 
 
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/login")
+bearer_scheme = HTTPBearer()
+
+pwd_context = CryptContext(schemes=["pbkdf2_sha256"], deprecated="auto")
+
+def get_moscow_time():
+    return datetime.now(ZoneInfo("Europe/Moscow"))
+
+def hash_password(password: str) -> str:
+    return pwd_context.hash(password)
+
+
+def verify_password(plain_password: str, password_hash: str) -> bool:
+    return pwd_context.verify(plain_password, password_hash)
 
 def generate_code():
     return str(random.randint(100000, 999999))
@@ -59,25 +72,26 @@ def create_access_token(data: dict, expires_delta: timedelta | None = None):
     to_encode = data.copy()
 
     if expires_delta:
-        expire = datetime.utcnow() + expires_delta
+        expire = get_moscow_time() + expires_delta
     else:
-        expire = datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+        expire = get_moscow_time() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
 
     to_encode.update({"exp": expire})
     encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
     return encoded_jwt
 
 
-def get_current_user(token: str = Depends(oauth2_scheme)):
+def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme)):
+    token = credentials.credentials
+
     credentials_exception = HTTPException(
         status_code=401,
         detail="Не удалось проверить токен",
-        headers={"WWW-Authenticate": "Bearer"},
     )
 
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        user_id: str | None = payload.get("sub")
+        user_id = payload.get("sub")
 
         if user_id is None:
             raise credentials_exception
@@ -136,23 +150,153 @@ class ResetPasswordRequest(BaseModel):
     new_password: str
     confirm_new_password: str
 
+
+class CreatePortfolioRequest(BaseModel):
+    name: str
+
+
+class AddPortfolioAssetRequest(BaseModel):
+    ticker: str
+    weight: float | None = None
+
+class UpdatePortfolioRequest(BaseModel):
+    name: str
+
+
+@app.put("/portfolios/{portfolio_id}")
+def update_portfolio(portfolio_id: int, payload: UpdatePortfolioRequest, current_user: User = Depends(get_current_user)):
+    db = SessionLocal()
+    try:
+        portfolio = db.query(Portfolio).filter(
+            Portfolio.id == portfolio_id,
+            Portfolio.user_id == current_user.id
+        ).first()
+
+        if not portfolio:
+            raise HTTPException(status_code=404, detail="Портфель не найден")
+
+        portfolio.name = payload.name
+        db.commit()
+
+        return {"message": "Портфель обновлён"}
+    finally:
+        db.close() 
+
 def decode_class(class_id: int) -> str:
     mapping = {
-        0: "Рискованная",
-        1: "Нейтральная",
-        2: "Привлекательная",
+        0: "Высокий уровень риска",
+        1: "Низкая инвестиционная привлекательность",
+        2: "Умеренная инвестиционная привлекательность",
+        3: "Высокая инвестиционная привлекательность",
     }
-    return mapping.get(class_id, "Неизвестно")
+    return mapping.get(class_id, "На данный момент не удалось определить класс инвестиционной оценки")
 
 
 def get_recommendation(class_id: int) -> str:
     mapping = {
-        0: "Избегать",
-        1: "Наблюдать",
-        2: "Рассмотреть",
+        0: "Рекомендуется избегать включения в инвестиционный портфель",
+        1: "Целесообразно наблюдение без активных инвестиционных действий",
+        2: "Допускается рассмотрение для включения в инвестиционный портфель",
+        3: "Рекомендуется к включению в инвестиционный портфель",
     }
-    return mapping.get(class_id, "Нет рекомендации")
+    return mapping.get(class_id, "На данный момент рекомендация  отсутствует")
 
+def get_explanation(class_id: int) -> str:
+    mapping = {
+        0: "Анализ показывает неблагоприятные характеристики актива: высокая волатильность, отрицательная доходность или значительные просадки. Такие параметры указывают на повышенные риски инвестирования.",
+        
+        1: "Анализ демонстрирует слабые инвестиционные показатели. Актив не обладает выраженными положительными характеристиками, что делает его малопривлекательным для включения в портфель.",
+        
+        2: "Анализ выявляет умеренно положительные характеристики актива. Наблюдается баланс между риском и доходностью, что делает его потенциально интересным для инвестирования при дополнительном анализе.",
+        
+        3: "Анализ показывает сильные инвестиционные характеристики: стабильная доходность, контролируемый уровень риска и положительная динамика. Актив является привлекательным для включения в инвестиционный портфель.",
+    }
+    return mapping.get(class_id, "Недостаточно данных для формирования объяснения")
+
+def explain_by_features(features: dict, class_id: int) -> list[str]:
+    reasons = []
+
+    return_30d = features.get("return_30d", 0)
+    return_90d = features.get("return_90d", 0)
+    volatility_30d = features.get("volatility_30d", 0)
+    price_to_ma30 = features.get("price_to_ma30", 1)
+    price_to_ma90 = features.get("price_to_ma90", 1)
+    max_drawdown_90d = features.get("max_drawdown_90d", 0)
+    sharpe_like_30d = features.get("sharpe_like_30d", 0)
+
+    if return_30d > 0.08:
+        reasons.append("за последние 30 дней наблюдается выраженная положительная доходность")
+    elif return_30d > 0:
+        reasons.append("за последние 30 дней наблюдается умеренно положительная доходность")
+    elif return_30d < -0.08:
+        reasons.append("за последние 30 дней зафиксирована выраженная отрицательная доходность")
+    elif return_30d < 0:
+        reasons.append("за последние 30 дней наблюдается отрицательная доходность")
+
+    if return_90d > 0.12:
+        reasons.append("среднесрочная динамика за 90 дней остаётся положительной")
+    elif return_90d < 0:
+        reasons.append("среднесрочная динамика за 90 дней остаётся отрицательной")
+
+    if volatility_30d > 0.05:
+        reasons.append("уровень волатильности является высоким, что увеличивает инвестиционный риск")
+    elif volatility_30d > 0.03:
+        reasons.append("уровень волатильности является умеренно повышенным")
+    else:
+        reasons.append("уровень волатильности остаётся контролируемым")
+
+    if price_to_ma30 > 1:
+        reasons.append("текущая цена находится выше 30-дневной скользящей средней")
+    else:
+        reasons.append("текущая цена находится ниже 30-дневной скользящей средней")
+
+    if price_to_ma90 > 1:
+        reasons.append("текущая цена находится выше 90-дневной скользящей средней")
+    else:
+        reasons.append("текущая цена находится ниже 90-дневной скользящей средней")
+
+    if max_drawdown_90d < -0.15:
+        reasons.append("зафиксирована существенная просадка за последние 90 дней")
+    elif max_drawdown_90d < -0.08:
+        reasons.append("наблюдается умеренная просадка за последние 90 дней")
+    else:
+        reasons.append("глубокая просадка за последние 90 дней не наблюдается")
+
+    if sharpe_like_30d > 1:
+        reasons.append("соотношение доходности к риску оценивается как благоприятное")
+    elif sharpe_like_30d > 0:
+        reasons.append("соотношение доходности к риску является умеренным")
+    else:
+        reasons.append("соотношение доходности к риску является неблагоприятным")
+
+    if class_id == 0:
+        summary_explanation = (
+            "Решение модели связано с преобладанием отрицательных факторов, "
+            "включая слабую доходность, повышенный риск или существенную просадку."
+        )
+    elif class_id == 1:
+        summary_explanation = (
+            "Решение модели связано с недостаточно выраженными положительными сигналами "
+            "и наличием факторов, ограничивающих инвестиционную привлекательность."
+        )
+    elif class_id == 2:
+        summary_explanation = (
+            "Решение модели связано с умеренно положительным сочетанием доходности и риска, "
+            "однако без ярко выраженного сильного сигнала."
+        )
+    elif class_id == 3:
+        summary_explanation = (
+            "Решение модели связано с преобладанием положительных факторов: "
+            "устойчивой динамикой, приемлемым риском и благоприятным положением цены."
+        )
+    else:
+        summary_explanation = "Недостаточно данных для интерпретации решения модели."
+
+    return {
+        "positive_factors": positive_factors,
+        "negative_factors": negative_factors,
+        "summary_explanation": summary_explanation,
+    }
 
 def validate_ticker(ticker: str) -> str:
     ticker = ticker.upper()
@@ -334,19 +478,44 @@ def load_history_from_csv(ticker: str, limit: int = 100):
     return records
 
 
-def predict_by_features(features: dict) -> int:
+def predict_by_features(features: dict) -> dict:
     input_df = pd.DataFrame(
         [
             {
                 "return_7d": features["return_7d"],
                 "return_14d": features["return_14d"],
+                "return_30d": features["return_30d"],
+                "return_90d": features["return_90d"],
                 "volatility_30d": features["volatility_30d"],
                 "price_to_ma30": features["price_to_ma30"],
+                "price_to_ma90": features["price_to_ma90"],
                 "avg_volume_30d": features["avg_volume_30d"],
+                "max_drawdown_90d": features["max_drawdown_90d"],
+                "sharpe_like_30d": features["sharpe_like_30d"],
             }
         ]
     )
 
+    prediction = int(model.predict(input_df)[0])
+    probabilities = model.predict_proba(input_df)[0]
+    confidence = float(probabilities[prediction])
+    feature_details = explain_by_features(features, prediction)
+
+    return {
+        "class_id": prediction,
+        "category": decode_class(prediction),
+        "recommendation": get_recommendation(prediction),
+        "explanation": get_explanation(prediction),
+        "summary_explanation": feature_details["summary_explanation"],
+        "positive_factors": feature_details["positive_factors"],
+        "negative_factors": feature_details["negative_factors"],
+        "confidence": round(confidence, 4),
+        "probabilities": {
+            str(class_id): round(float(prob), 4)
+            for class_id, prob in zip(model.classes_, probabilities)
+        }
+    }
+    
     prediction = model.predict(input_df)[0]
     return int(prediction)
 
@@ -360,6 +529,42 @@ def root():
 def get_tickers():
     return {"tickers": AVAILABLE_TICKERS}
 
+@app.post("/auth/register")
+def register(payload: RegisterRequest):
+    db = SessionLocal()
+    try:
+        if payload.password != payload.confirm_password:
+            raise HTTPException(status_code=400, detail="Пароли не совпадают")
+
+        existing_user = db.query(User).filter(User.username == payload.username).first()
+        if existing_user:
+            raise HTTPException(status_code=400, detail="Логин уже занят")
+
+        existing_email = db.query(User).filter(User.email == payload.email).first()
+        if existing_email:
+            raise HTTPException(status_code=400, detail="Email уже используется")
+
+        user = User(
+            full_name=payload.full_name,
+            username=payload.username,
+            email=payload.email,
+            password_hash=hash_password(payload.password),
+        )
+
+        db.add(user)
+        db.commit()
+        db.refresh(user)
+
+        return {
+            "message": "Пользователь зарегистрирован",
+            "user_id": user.id,
+            "username": user.username,
+            "email": user.email,
+        }
+    finally:
+        db.close()
+
+
 @app.post("/auth/login")
 def login(payload: LoginRequest):
     db = SessionLocal()
@@ -371,22 +576,107 @@ def login(payload: LoginRequest):
         if not verify_password(payload.password, user.password_hash):
             raise HTTPException(status_code=400, detail="Неверный пароль")
 
-        user.last_login_at = datetime.utcnow()
+        user.last_login_at = get_moscow_time()
         db.commit()
 
         access_token = create_access_token(
-            data={"sub": str(user.id)},
-            expires_delta=timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES),
+            data={"sub": str(user.id)}
         )
 
         return {
-            "message": "Вход выполнен успешно",
+            "message": "Вход выполнен",
             "access_token": access_token,
             "token_type": "bearer",
             "user_id": user.id,
             "username": user.username,
-            "last_login_at": user.last_login_at.isoformat() if user.last_login_at else None,
         }
+    finally:
+        db.close()
+
+
+@app.post("/auth/change-password")
+def change_password(payload: ChangePasswordRequest):
+    db = SessionLocal()
+    try:
+        user = db.query(User).filter(User.username == payload.username).first()
+        if not user:
+            raise HTTPException(status_code=404, detail="Пользователь не найден")
+
+        if not verify_password(payload.current_password, user.password_hash):
+            raise HTTPException(status_code=400, detail="Текущий пароль неверный")
+
+        if payload.new_password != payload.confirm_new_password:
+            raise HTTPException(status_code=400, detail="Новые пароли не совпадают")
+
+        user.password_hash = hash_password(payload.new_password)
+        db.commit()
+
+        return {"message": "Пароль изменён"}
+    finally:
+        db.close()
+
+
+@app.post("/auth/request-password-reset")
+def request_password_reset(payload: RequestPasswordResetRequest):
+    db = SessionLocal()
+    try:
+        user = db.query(User).filter(User.email == payload.email).first()
+        if not user:
+            raise HTTPException(status_code=404, detail="Пользователь не найден")
+
+        code = generate_code()
+        expires_at = get_moscow_time() + timedelta(minutes=5)
+
+        reset_code = PasswordResetCode(
+            user_id=user.id,
+            code=code,
+            expires_at=expires_at,
+            is_used=False,
+        )
+
+        db.add(reset_code)
+        db.commit()
+
+        send_reset_code_email(user.email, code)
+
+        return {"message": "Код отправлен на email"}
+    finally:
+        db.close()
+
+
+@app.post("/auth/reset-password")
+def reset_password(payload: ResetPasswordRequest):
+    db = SessionLocal()
+    try:
+        user = db.query(User).filter(User.email == payload.email).first()
+        if not user:
+            raise HTTPException(status_code=404, detail="Пользователь не найден")
+
+        if payload.new_password != payload.confirm_new_password:
+            raise HTTPException(status_code=400, detail="Пароли не совпадают")
+
+        reset_code = (
+            db.query(PasswordResetCode)
+            .filter(
+                PasswordResetCode.user_id == user.id,
+                PasswordResetCode.code == payload.code,
+                PasswordResetCode.is_used == False,
+            )
+            .order_by(PasswordResetCode.id.desc())
+            .first()
+        )
+
+        if not reset_code:
+            raise HTTPException(status_code=400, detail="Неверный код")
+
+        if get_moscow_time() > reset_code.expires_at:
+            raise HTTPException(status_code=400, detail="Код истёк")
+
+        reset_code.is_used = True
+        user.password_hash = hash_password(payload.new_password)
+        db.commit()
+
+        return {"message": "Пароль восстановлен"}
     finally:
         db.close()
 
@@ -401,6 +691,167 @@ def get_me(current_user: User = Depends(get_current_user)):
         "last_login_at": current_user.last_login_at.isoformat() if current_user.last_login_at else None,
     }
 
+@app.post("/portfolios")
+def create_portfolio(
+    payload: CreatePortfolioRequest,
+    current_user: User = Depends(get_current_user)
+):
+    db = SessionLocal()
+    try:
+        portfolio = Portfolio(
+            user_id=current_user.id,
+            name=payload.name
+        )
+        db.add(portfolio)
+        db.commit()
+        db.refresh(portfolio)
+
+        return {
+            "message": "Портфель создан",
+            "portfolio_id": portfolio.id,
+            "name": portfolio.name,
+            "user_id": current_user.id,
+        }
+    finally:
+        db.close()
+
+@app.get("/portfolios")
+def get_portfolios(current_user: User = Depends(get_current_user)):
+    db = SessionLocal()
+    try:
+        portfolios = db.query(Portfolio).filter(Portfolio.user_id == current_user.id).all()
+
+        return [
+            {
+                "id": p.id,
+                "name": p.name,
+                "created_at": p.created_at.isoformat(),
+            }
+            for p in portfolios
+        ]
+    finally:
+        db.close()
+
+@app.delete("/portfolios/{portfolio_id}")
+def delete_portfolio(portfolio_id: int, current_user: User = Depends(get_current_user)):
+    db = SessionLocal()
+    try:
+        portfolio = db.query(Portfolio).filter(
+            Portfolio.id == portfolio_id,
+            Portfolio.user_id == current_user.id
+        ).first()
+
+        if not portfolio:
+            raise HTTPException(status_code=404, detail="Портфель не найден")
+
+        db.delete(portfolio)
+        db.commit()
+
+        return {"message": "Портфель удалён"}
+    finally:
+        db.close()
+
+@app.post("/portfolios/{portfolio_id}/assets")
+def add_asset_to_portfolio(
+    portfolio_id: int,
+    payload: AddPortfolioAssetRequest,
+    current_user: User = Depends(get_current_user)
+):
+    db = SessionLocal()
+    try:
+        portfolio = (
+            db.query(Portfolio)
+            .filter(Portfolio.id == portfolio_id, Portfolio.user_id == current_user.id)
+            .first()
+        )
+
+        if not portfolio:
+            raise HTTPException(status_code=404, detail="Портфель не найден")
+
+        ticker = validate_ticker(payload.ticker)
+
+        asset = PortfolioAsset(
+            portfolio_id=portfolio.id,
+            ticker=ticker,
+            weight=payload.weight,
+        )
+        db.add(asset)
+        db.commit()
+        db.refresh(asset)
+
+        return {
+            "message": "Акция добавлена в портфель",
+            "portfolio_id": portfolio.id,
+            "asset_id": asset.id,
+            "ticker": asset.ticker,
+            "weight": asset.weight,
+        }
+    finally:
+        db.close()
+
+@app.get("/portfolios/{portfolio_id}")
+def get_portfolio(
+    portfolio_id: int,
+    current_user: User = Depends(get_current_user)
+):
+    db = SessionLocal()
+    try:
+        portfolio = (
+            db.query(Portfolio)
+            .filter(Portfolio.id == portfolio_id, Portfolio.user_id == current_user.id)
+            .first()
+        )
+
+        if not portfolio:
+            raise HTTPException(status_code=404, detail="Портфель не найден")
+
+        return {
+            "portfolio_id": portfolio.id,
+            "name": portfolio.name,
+            "user_id": portfolio.user_id,
+            "assets": [
+                {
+                    "asset_id": asset.id,
+                    "ticker": asset.ticker,
+                    "weight": asset.weight,
+                }
+                for asset in portfolio.assets
+            ],
+        }
+    finally:
+        db.close()
+
+@app.get("/portfolios/{portfolio_id}")
+def get_portfolio(
+    portfolio_id: int,
+    current_user: User = Depends(get_current_user)
+):
+    db = SessionLocal()
+    try:
+        portfolio = (
+            db.query(Portfolio)
+            .filter(Portfolio.id == portfolio_id, Portfolio.user_id == current_user.id)
+            .first()
+        )
+
+        if not portfolio:
+            raise HTTPException(status_code=404, detail="Портфель не найден")
+
+        return {
+            "portfolio_id": portfolio.id,
+            "name": portfolio.name,
+            "user_id": portfolio.user_id,
+            "assets": [
+                {
+                    "asset_id": asset.id,
+                    "ticker": asset.ticker,
+                    "weight": asset.weight,
+                }
+                for asset in portfolio.assets
+            ],
+        }
+    finally:
+        db.close()
 
 @app.post("/refresh-data/{ticker}")
 def refresh_data_by_ticker(ticker: str):
@@ -479,20 +930,70 @@ def predict(features: StockFeatures):
     features_dict = {
         "return_7d": features.return_7d,
         "return_14d": features.return_14d,
+        "return_30d": features.return_30d,
+        "return_90d": features.return_90d,
         "volatility_30d": features.volatility_30d,
         "price_to_ma30": features.price_to_ma30,
+        "price_to_ma90": features.price_to_ma90,
         "avg_volume_30d": features.avg_volume_30d,
+        "max_drawdown_90d": features.max_drawdown_90d,
+        "sharpe_like_30d": features.sharpe_like_30d,
     }
 
-    class_id = predict_by_features(features_dict)
+    prediction_result = predict_by_features(features_dict)
 
     return {
         "features": features_dict,
-        "class_id": class_id,
-        "class_name": decode_class(class_id),
-        "recommendation": get_recommendation(class_id),
+        **prediction_result,
     }
 
+@app.post("/predict")
+def predict(features: StockFeatures):
+    features_dict = {
+        "return_7d": features.return_7d,
+        "return_14d": features.return_14d,
+        "return_30d": features.return_30d,
+        "return_90d": features.return_90d,
+        "volatility_30d": features.volatility_30d,
+        "price_to_ma30": features.price_to_ma30,
+        "price_to_ma90": features.price_to_ma90,
+        "avg_volume_30d": features.avg_volume_30d,
+        "max_drawdown_90d": features.max_drawdown_90d,
+        "sharpe_like_30d": features.sharpe_like_30d,
+    }
+
+    prediction_result = predict_by_features(features_dict)
+
+    return {
+        "features": features_dict,
+        **prediction_result,
+    }
+
+@app.get("/my-predictions")
+def get_my_predictions(current_user: User = Depends(get_current_user)):
+    db = SessionLocal()
+    try:
+        predictions = (
+            db.query(PredictionHistory)
+            .filter(PredictionHistory.user_id == current_user.id)
+            .order_by(PredictionHistory.created_at.desc())
+            .all()
+        )
+
+        return [
+            {
+                "ticker": p.ticker,
+                "class_id": p.class_id,
+                "category": p.category,
+                "signal_level": p.signal_level,
+                "recommendation": p.recommendation,
+                "confidence": p.confidence,
+                "created_at": p.created_at.isoformat(),
+            }
+            for p in predictions
+        ]
+    finally:
+        db.close()
 
 @app.get("/features/{ticker}")
 def get_features_by_ticker(ticker: str):
@@ -506,7 +1007,7 @@ def get_features_by_ticker(ticker: str):
 
 
 @app.get("/history/{ticker}")
-def get_history_by_ticker(ticker: str, limit: int = 100):
+def get_history_by_ticker(ticker: str,current_user: User = Depends(get_current_user), limit: int = 100):
     ticker = validate_ticker(ticker)
     history = load_history_from_csv(ticker, limit)
 
@@ -518,90 +1019,37 @@ def get_history_by_ticker(ticker: str, limit: int = 100):
 
 
 @app.get("/predict-from-ticker/{ticker}")
-def predict_from_ticker(ticker: str):
+def predict_from_ticker(
+    ticker: str,
+    current_user: User = Depends(get_current_user)
+):
     ticker = validate_ticker(ticker)
     features = calculate_features_from_csv(ticker)
-    class_id = predict_by_features(features)
+    prediction_result = predict_by_features(features)
+
+    db = SessionLocal()
+    try:
+        prediction = PredictionHistory(
+            user_id=current_user.id,
+            ticker=ticker,
+            class_id=prediction_result["class_id"],
+            category=prediction_result["category"],
+            signal_level=prediction_result["signal_level"],
+            recommendation=prediction_result["recommendation"],
+            confidence=prediction_result["confidence"],
+        )
+        db.add(prediction)
+        db.commit()
+    finally:
+        db.close()
 
     return {
         "ticker": ticker,
         "features": features,
-        "class_id": class_id,
-        "class_name": decode_class(class_id),
-        "recommendation": get_recommendation(class_id),
+        **prediction_result,
     }
 
 @app.get("/test-email")
 def test_email():
     return send_reset_code_email("lumiiere@mail.ru", "123456")
 
-@app.post("/auth/request-password-reset")
-def request_password_reset(payload: RequestPasswordResetRequest):
-    db = SessionLocal()
-    try:
-        user = db.query(User).filter(User.email == payload.email).first()
-
-        if not user:
-            raise HTTPException(status_code=404, detail="Пользователь не найден")
-
-        code = generate_code()
-        expires_at = datetime.utcnow() + timedelta(minutes=5)
-
-        reset_code = PasswordResetCode(
-            user_id=user.id,
-            code=code,
-            expires_at=expires_at,
-            is_used=False
-        )
-
-        db.add(reset_code)
-        db.commit()
-
-        # отправка email
-        send_reset_code_email(user.email, code)
-
-        return {"message": "Код отправлен на email"}
-    finally:
-        db.close()
-
-
-@app.post("/auth/reset-password")
-def reset_password(payload: ResetPasswordRequest):
-    db = SessionLocal()
-    try:
-        user = db.query(User).filter(User.email == payload.email).first()
-
-        if not user:
-            raise HTTPException(status_code=404, detail="Пользователь не найден")
-
-        if payload.new_password != payload.confirm_new_password:
-            raise HTTPException(status_code=400, detail="Пароли не совпадают")
-
-        reset_code = (
-            db.query(PasswordResetCode)
-            .filter(
-                PasswordResetCode.user_id == user.id,
-                PasswordResetCode.code == payload.code,
-                PasswordResetCode.is_used == False
-            )
-            .order_by(PasswordResetCode.id.desc())
-            .first()
-        )
-
-        if not reset_code:
-            raise HTTPException(status_code=400, detail="Неверный код")
-
-        if datetime.utcnow() > reset_code.expires_at:
-            raise HTTPException(status_code=400, detail="Код истёк")
-
-        # помечаем код использованным
-        reset_code.is_used = True
-
-        # меняем пароль
-        user.password_hash = hash_password(payload.new_password)
-
-        db.commit()
-
-        return {"message": "Пароль успешно восстановлен"}
-    finally:
-        db.close()
