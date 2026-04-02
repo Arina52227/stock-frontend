@@ -2,6 +2,8 @@ from pathlib import Path
 from datetime import datetime, timedelta
 import subprocess
 import sys
+import os
+from dotenv import load_dotenv
 import random
 import joblib
 import pandas as pd
@@ -16,12 +18,13 @@ from backend.database import engine, SessionLocal
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import backend.models
-from backend.email_service import send_registration_email, send_reset_code_email
+from backend.email_service import  send_reset_code_email
 
 
-SECRET_KEY = "super_secret_key_change_me_123456789"
-ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_MINUTES = 60
+load_dotenv()
+SECRET_KEY = os.getenv("SECRET_KEY")
+ALGORITHM = os.getenv("ALGORITHM", "HS256")
+ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", 60))
 
 app = FastAPI(title="Stock ML API")
 Base.metadata.create_all(bind=engine)
@@ -230,7 +233,7 @@ def explain_by_features(features: dict, class_id: int) -> dict:
     max_drawdown_90d = features.get("max_drawdown_90d", 0)
     sharpe_like_30d = features.get("sharpe_like_30d", 0)
 
-    # 📈 Доходность
+    #Доходность
     if return_30d > 0.08:
         positive_factors.append("Высокая положительная доходность за 30 дней")
     elif return_30d > 0:
@@ -245,7 +248,7 @@ def explain_by_features(features: dict, class_id: int) -> dict:
     elif return_90d < 0:
         negative_factors.append("Отрицательная динамика за 90 дней")
 
-    # 📉 Волатильность
+    # Волатильность
     if volatility_30d > 0.05:
         negative_factors.append("Высокая волатильность (повышенный риск)")
     elif volatility_30d > 0.03:
@@ -253,7 +256,7 @@ def explain_by_features(features: dict, class_id: int) -> dict:
     else:
         positive_factors.append("Низкая волатильность")
 
-    # 📊 Скользящие средние
+    # Скользящие средние
     if price_to_ma30 > 1:
         positive_factors.append("Цена выше 30-дневной средней")
     else:
@@ -264,7 +267,7 @@ def explain_by_features(features: dict, class_id: int) -> dict:
     else:
         negative_factors.append("Цена ниже 90-дневной средней")
 
-    # 📉 Просадка
+    #Просадка
     if max_drawdown_90d < -0.15:
         negative_factors.append("Сильная просадка за 90 дней")
     elif max_drawdown_90d < -0.08:
@@ -272,7 +275,7 @@ def explain_by_features(features: dict, class_id: int) -> dict:
     else:
         positive_factors.append("Отсутствие значительной просадки")
 
-    # 📊 Sharpe
+    #Sharpe
     if sharpe_like_30d > 1:
         positive_factors.append("Хорошее соотношение доходности и риска")
     elif sharpe_like_30d > 0:
@@ -280,7 +283,7 @@ def explain_by_features(features: dict, class_id: int) -> dict:
     else:
         negative_factors.append("Неблагоприятное соотношение доходности и риска")
 
-    # 🧠 Итог
+    #Итог
     if class_id == 0:
         summary_explanation = "Преобладают негативные факторы и высокий риск."
     elif class_id == 1:
@@ -1040,7 +1043,35 @@ def predict(features: StockFeatures):
     }
 
 
+@app.get("/chart/{ticker}")
+def get_chart(ticker: str, limit: int = 120):
+    ticker = validate_ticker(ticker)
 
+    file_path = DATA_DIR / f"{ticker}.csv"
+    if not file_path.exists():
+        raise HTTPException(status_code=404, detail="Нет данных")
+
+    df = pd.read_csv(file_path)
+    df["date"] = pd.to_datetime(df["date"])
+    df = df.sort_values("date").tail(limit)
+
+    #Добавляем индикаторы
+    df["ma_30"] = df["close"].rolling(30).mean()
+    df["ma_7"] = df["close"].rolling(7).mean()
+
+    return {
+        "ticker": ticker,
+        "chart": [
+            {
+                "date": str(row["date"].date()),
+                "close": float(row["close"]),
+                "ma_7": float(row["ma_7"]) if not pd.isna(row["ma_7"]) else None,
+                "ma_30": float(row["ma_30"]) if not pd.isna(row["ma_30"]) else None,
+                "volume": float(row["volume"]),
+            }
+            for _, row in df.iterrows()
+        ]
+    }
    
 
 @app.get("/my-predictions")
@@ -1085,6 +1116,74 @@ def get_features_by_ticker(ticker: str):
         "features": features,
     }
 
+@app.get("/chart-with-predictions/{ticker}")
+def chart_with_predictions(ticker: str, limit: int = 120):
+    ticker = validate_ticker(ticker)
+
+    file_path = DATA_DIR / f"{ticker}.csv"
+    if not file_path.exists():
+        raise HTTPException(status_code=404, detail="Нет данных")
+
+    df = pd.read_csv(file_path)
+    df["date"] = pd.to_datetime(df["date"])
+    df = df.sort_values("date")
+
+    # признаки
+    df["return_7d"] = df["close"].pct_change(7)
+    df["return_14d"] = df["close"].pct_change(14)
+    df["return_30d"] = df["close"].pct_change(30)
+    df["return_90d"] = df["close"].pct_change(90)
+
+    df["daily_return"] = df["close"].pct_change()
+    df["volatility_30d"] = df["daily_return"].rolling(30).std()
+
+    df["ma_30"] = df["close"].rolling(30).mean()
+    df["ma_90"] = df["close"].rolling(90).mean()
+
+    df["price_to_ma30"] = df["close"] / df["ma_30"]
+    df["price_to_ma90"] = df["close"] / df["ma_90"]
+
+    df["avg_volume_30d"] = df["volume"].rolling(30).mean()
+
+    df["max_drawdown_90d"] = (
+        df["close"] / df["close"].rolling(90).max() - 1
+    )
+
+    df["sharpe_like_30d"] = (
+        df["return_30d"] / df["volatility_30d"]
+    )
+
+    df = df.dropna().tail(limit)
+
+    # предсказания
+    results = []
+
+    for _, row in df.iterrows():
+        features = {
+            "return_7d": row["return_7d"],
+            "return_14d": row["return_14d"],
+            "return_30d": row["return_30d"],
+            "return_90d": row["return_90d"],
+            "volatility_30d": row["volatility_30d"],
+            "price_to_ma30": row["price_to_ma30"],
+            "price_to_ma90": row["price_to_ma90"],
+            "avg_volume_30d": row["avg_volume_30d"],
+            "max_drawdown_90d": row["max_drawdown_90d"],
+            "sharpe_like_30d": row["sharpe_like_30d"],
+        }
+
+        pred = int(model.predict(pd.DataFrame([features]))[0])
+
+        results.append({
+            "date": str(row["date"].date()),
+            "close": float(row["close"]),
+            "class_id": pred
+        })
+
+    return {
+        "ticker": ticker,
+        "data": results
+    }
 
 @app.get("/history/{ticker}")
 def get_history_by_ticker(ticker: str,current_user: User = Depends(get_current_user), limit: int = 100):

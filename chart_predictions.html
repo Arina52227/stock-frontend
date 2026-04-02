@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <script src="https://cdn.plot.ly/plotly-latest.min.js"></script>
+</head>
+<body>
+
+<h2>Анализ акций</h2>
+
+<select id="tickerSelect">
+</select>
+
+<button onclick="loadChart()">Показать</button>
+
+<div id="chart"></div>
+
+<script>
+async function loadTickers() {
+    const response = await fetch("http://localhost:8000/tickers");
+    const data = await response.json();
+
+    const select = document.getElementById("tickerSelect");
+
+    data.tickers.forEach(ticker => {
+        const option = document.createElement("option");
+        option.value = ticker;
+        option.text = ticker;
+        select.appendChild(option);
+    });
+}
+
+async function loadChart() {
+    const ticker = document.getElementById("tickerSelect").value;
+
+    const response = await fetch(`http://localhost:8000/chart-with-predictions/${ticker}`);
+    const data = await response.json();
+
+    const dates = data.data.map(x => x.date);
+    const prices = data.data.map(x => x.close);
+    const classes = data.data.map(x => x.class_id);
+
+    function getColor(c) {
+        if (c === 0) return "red";
+        if (c === 1) return "orange";
+        if (c === 2) return "blue";
+        if (c === 3) return "green";
+    }
+
+    const colors = classes.map(c => getColor(c));
+
+    const traceLine = {
+        x: dates,
+        y: prices,
+        mode: 'lines',
+        name: 'Цена',
+    };
+
+    const tracePoints = {
+        x: dates,
+        y: prices,
+        mode: 'markers',
+        marker: {
+            size: 8,
+            color: colors
+        },
+        name: 'Сигнал модели'
+    };
+
+    const layout = {
+        title: ticker,
+        xaxis: { title: "Дата" },
+        yaxis: { title: "Цена" }
+    };
+
+    Plotly.newPlot('chart', [traceLine, tracePoints], layout);
+}
+
+// загрузка тикеров при открытии страницы
+loadTickers();
+loadTickers().then(() => loadChart());
+</script>
+
+</body>
+</html>

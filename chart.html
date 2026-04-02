@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <script src="https://cdn.plot.ly/plotly-latest.min.js"></script>
+</head>
+<body>
+
+<h2>График акции</h2>
+<div id="chart"></div>
+
+<script>
+async function loadChart() {
+    const response = await fetch("http://localhost:8000/chart/SBER");
+    const data = await response.json();
+
+    const dates = data.chart.map(x => x.date);
+    const prices = data.chart.map(x => x.close);
+    const ma7 = data.chart.map(x => x.ma_7);
+    const ma30 = data.chart.map(x => x.ma_30);
+
+    const trace1 = {
+        x: dates,
+        y: prices,
+        mode: 'lines',
+        name: 'Цена',
+    };
+
+    const trace2 = {
+        x: dates,
+        y: ma7,
+        mode: 'lines',
+        name: 'MA 7',
+    };
+
+    const trace3 = {
+        x: dates,
+        y: ma30,
+        mode: 'lines',
+        name: 'MA 30',
+    };
+
+    const layout = {
+        title: data.ticker,
+        xaxis: { title: "Дата" },
+        yaxis: { title: "Цена" }
+    };
+
+    Plotly.newPlot('chart', [trace1, trace2, trace3], layout);
+}
+
+loadChart();
+</script>
+
+</body>
+</html>
