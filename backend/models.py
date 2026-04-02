@@ -65,23 +65,15 @@ class PredictionHistory(Base):
     __tablename__ = "prediction_history"
 
     id = Column(Integer, primary_key=True, index=True)
-
     user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
     portfolio_id = Column(Integer, ForeignKey("portfolios.id"), nullable=True)
-
     ticker = Column(String, nullable=False)
-
     class_id = Column(Integer, nullable=False)
     category = Column(String, nullable=False)
     signal_level = Column(String, nullable=False)
     recommendation = Column(Text, nullable=False)
     confidence = Column(Float, nullable=False)
-
     created_at = Column(DateTime, default=moscow_now, nullable=False)
-
-    user = relationship("User", back_populates="predictions")
-    portfolio = relationship("Portfolio", back_populates="predictions")
-
 
 class RetrainHistory(Base):
     __tablename__ = "retrain_history"

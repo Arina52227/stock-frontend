@@ -1,51 +1,81 @@
-import os
 import smtplib
+import os
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
-from dotenv import load_dotenv
-
-load_dotenv()
 
 EMAIL_HOST = os.getenv("EMAIL_HOST")
 EMAIL_PORT = int(os.getenv("EMAIL_PORT", 465))
 EMAIL_USER = os.getenv("EMAIL_USER")
 EMAIL_PASSWORD = os.getenv("EMAIL_PASSWORD")
-EMAIL_FROM = os.getenv("EMAIL_FROM", EMAIL_USER)
-EMAIL_FROM_NAME = os.getenv("EMAIL_FROM_NAME", "InvestApp")
+
+EMAIL_FROM_NAME = "InvestAI"
 
 
-
-def send_reset_code_email(to_email: str, code: str) -> dict:
+# 📩 Письмо при регистрации
+def send_registration_email(to_email: str, full_name: str) -> dict:
     if not EMAIL_HOST or not EMAIL_USER or not EMAIL_PASSWORD:
-        raise RuntimeError("EMAIL_HOST / EMAIL_USER / EMAIL_PASSWORD не заданы в .env")
+        raise RuntimeError("EMAIL настройки не заданы")
 
-    subject = "Восстановление пароля"
+    subject = "Регистрация в InvestAI"
+
     html_body = f"""
     <html>
       <body>
-        <h3>Код восстановления пароля</h3>
-        <p>Ваш код: <b>{code}</b></p>
-        <p>Срок действия: 5 минут.</p>
+        <h2>Регистрация успешна</h2>
+        <p>Здравствуйте, <b>{full_name}</b>!</p>
+        <p>Вы зарегистрировались в системе InvestAI.</p>
+        <p>Теперь вы можете пользоваться аналитикой и прогнозами.</p>
       </body>
     </html>
     """
 
     msg = MIMEMultipart("alternative")
     msg["Subject"] = subject
-    msg["From"] = f"{EMAIL_FROM_NAME} <{EMAIL_FROM}>"
+    msg["From"] = f"{EMAIL_FROM_NAME} <{EMAIL_USER}>"
     msg["To"] = to_email
 
-    part = MIMEText(html_body, "html", "utf-8")
-    msg.attach(part)
+    msg.attach(MIMEText(html_body, "html", "utf-8"))
 
     server = smtplib.SMTP_SSL(EMAIL_HOST, EMAIL_PORT)
     try:
         server.login(EMAIL_USER, EMAIL_PASSWORD)
-        server.sendmail(EMAIL_FROM, [to_email], msg.as_string())
+        server.sendmail(EMAIL_USER, [to_email], msg.as_string())
     finally:
-        try:
-            server.quit()
-        except Exception:
-            server.close()
+        server.quit()
 
-    return {"status": "sent", "to": to_email}
+    return {"status": "sent"}
+
+
+# 🔐 Письмо восстановления пароля
+def send_reset_code_email(to_email: str, code: str) -> dict:
+    if not EMAIL_HOST or not EMAIL_USER or not EMAIL_PASSWORD:
+        raise RuntimeError("EMAIL настройки не заданы")
+
+    subject = "Восстановление пароля"
+
+    html_body = f"""
+    <html>
+      <body>
+        <h2>Восстановление пароля</h2>
+        <p>Ваш код для сброса пароля:</p>
+        <h1>{code}</h1>
+        <p>Код действителен в течение 5 минут.</p>
+      </body>
+    </html>
+    """
+
+    msg = MIMEMultipart("alternative")
+    msg["Subject"] = subject
+    msg["From"] = f"{EMAIL_FROM_NAME} <{EMAIL_USER}>"
+    msg["To"] = to_email
+
+    msg.attach(MIMEText(html_body, "html", "utf-8"))
+
+    server = smtplib.SMTP_SSL(EMAIL_HOST, EMAIL_PORT)
+    try:
+        server.login(EMAIL_USER, EMAIL_PASSWORD)
+        server.sendmail(EMAIL_USER, [to_email], msg.as_string())
+    finally:
+        server.quit()
+
+    return {"status": "sent"}

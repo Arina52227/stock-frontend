@@ -3,7 +3,6 @@ from datetime import datetime, timedelta
 import subprocess
 import sys
 import random
-
 import joblib
 import pandas as pd
 import requests
@@ -17,8 +16,7 @@ from backend.database import engine, SessionLocal
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import backend.models
-from backend.email_service import send_reset_code_email
-
+from backend.email_service import send_registration_email, send_reset_code_email
 
 
 SECRET_KEY = "super_secret_key_change_me_123456789"
@@ -54,6 +52,58 @@ model = joblib.load(MODEL_PATH)
 bearer_scheme = HTTPBearer()
 
 pwd_context = CryptContext(schemes=["pbkdf2_sha256"], deprecated="auto")
+
+
+class StockFeatures(BaseModel):
+    return_7d: float
+    return_14d: float
+    volatility_30d: float
+    price_to_ma30: float
+    avg_volume_30d: float
+
+
+class RegisterRequest(BaseModel):
+    full_name: str
+    username: str
+    email: str
+    password: str
+    confirm_password: str
+
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+class ChangePasswordRequest(BaseModel):
+    username: str
+    current_password: str
+    new_password: str
+    confirm_new_password: str
+
+
+class RequestPasswordResetRequest(BaseModel):
+    email: str
+
+
+class ResetPasswordRequest(BaseModel):
+    email: str
+    code: str
+    new_password: str
+    confirm_new_password: str
+
+
+class CreatePortfolioRequest(BaseModel):
+    name: str
+
+
+class AddPortfolioAssetRequest(BaseModel):
+    ticker: str
+    weight: float | None = None
+
+class UpdatePortfolioRequest(BaseModel):
+    name: str
+
 
 def get_moscow_time():
     return datetime.now(ZoneInfo("Europe/Moscow"))
@@ -112,75 +162,8 @@ def reload_model():
     global model
     model = joblib.load(MODEL_PATH)
 
-class StockFeatures(BaseModel):
-    return_7d: float
-    return_14d: float
-    volatility_30d: float
-    price_to_ma30: float
-    avg_volume_30d: float
 
 
-class RegisterRequest(BaseModel):
-    full_name: str
-    username: str
-    email: str
-    password: str
-    confirm_password: str
-
-
-class LoginRequest(BaseModel):
-    username: str
-    password: str
-
-
-class ChangePasswordRequest(BaseModel):
-    username: str
-    current_password: str
-    new_password: str
-    confirm_new_password: str
-
-
-class RequestPasswordResetRequest(BaseModel):
-    email: str
-
-
-class ResetPasswordRequest(BaseModel):
-    email: str
-    code: str
-    new_password: str
-    confirm_new_password: str
-
-
-class CreatePortfolioRequest(BaseModel):
-    name: str
-
-
-class AddPortfolioAssetRequest(BaseModel):
-    ticker: str
-    weight: float | None = None
-
-class UpdatePortfolioRequest(BaseModel):
-    name: str
-
-
-@app.put("/portfolios/{portfolio_id}")
-def update_portfolio(portfolio_id: int, payload: UpdatePortfolioRequest, current_user: User = Depends(get_current_user)):
-    db = SessionLocal()
-    try:
-        portfolio = db.query(Portfolio).filter(
-            Portfolio.id == portfolio_id,
-            Portfolio.user_id == current_user.id
-        ).first()
-
-        if not portfolio:
-            raise HTTPException(status_code=404, detail="Портфель не найден")
-
-        portfolio.name = payload.name
-        db.commit()
-
-        return {"message": "Портфель обновлён"}
-    finally:
-        db.close() 
 
 def decode_class(class_id: int) -> str:
     mapping = {
@@ -190,7 +173,15 @@ def decode_class(class_id: int) -> str:
         3: "Высокая инвестиционная привлекательность",
     }
     return mapping.get(class_id, "На данный момент не удалось определить класс инвестиционной оценки")
-
+ 
+def get_signal_level(class_id: int) -> str:
+    mapping = {
+        0: "Очень низкий",
+        1: "Низкий",
+        2: "Средний",
+        3: "Высокий",
+    }
+    return mapping.get(class_id, "Не определён") 
 
 def get_recommendation(class_id: int) -> str:
     mapping = {
@@ -213,90 +204,7 @@ def get_explanation(class_id: int) -> str:
     }
     return mapping.get(class_id, "Недостаточно данных для формирования объяснения")
 
-def explain_by_features(features: dict, class_id: int) -> list[str]:
-    reasons = []
 
-    return_30d = features.get("return_30d", 0)
-    return_90d = features.get("return_90d", 0)
-    volatility_30d = features.get("volatility_30d", 0)
-    price_to_ma30 = features.get("price_to_ma30", 1)
-    price_to_ma90 = features.get("price_to_ma90", 1)
-    max_drawdown_90d = features.get("max_drawdown_90d", 0)
-    sharpe_like_30d = features.get("sharpe_like_30d", 0)
-
-    if return_30d > 0.08:
-        reasons.append("за последние 30 дней наблюдается выраженная положительная доходность")
-    elif return_30d > 0:
-        reasons.append("за последние 30 дней наблюдается умеренно положительная доходность")
-    elif return_30d < -0.08:
-        reasons.append("за последние 30 дней зафиксирована выраженная отрицательная доходность")
-    elif return_30d < 0:
-        reasons.append("за последние 30 дней наблюдается отрицательная доходность")
-
-    if return_90d > 0.12:
-        reasons.append("среднесрочная динамика за 90 дней остаётся положительной")
-    elif return_90d < 0:
-        reasons.append("среднесрочная динамика за 90 дней остаётся отрицательной")
-
-    if volatility_30d > 0.05:
-        reasons.append("уровень волатильности является высоким, что увеличивает инвестиционный риск")
-    elif volatility_30d > 0.03:
-        reasons.append("уровень волатильности является умеренно повышенным")
-    else:
-        reasons.append("уровень волатильности остаётся контролируемым")
-
-    if price_to_ma30 > 1:
-        reasons.append("текущая цена находится выше 30-дневной скользящей средней")
-    else:
-        reasons.append("текущая цена находится ниже 30-дневной скользящей средней")
-
-    if price_to_ma90 > 1:
-        reasons.append("текущая цена находится выше 90-дневной скользящей средней")
-    else:
-        reasons.append("текущая цена находится ниже 90-дневной скользящей средней")
-
-    if max_drawdown_90d < -0.15:
-        reasons.append("зафиксирована существенная просадка за последние 90 дней")
-    elif max_drawdown_90d < -0.08:
-        reasons.append("наблюдается умеренная просадка за последние 90 дней")
-    else:
-        reasons.append("глубокая просадка за последние 90 дней не наблюдается")
-
-    if sharpe_like_30d > 1:
-        reasons.append("соотношение доходности к риску оценивается как благоприятное")
-    elif sharpe_like_30d > 0:
-        reasons.append("соотношение доходности к риску является умеренным")
-    else:
-        reasons.append("соотношение доходности к риску является неблагоприятным")
-
-    if class_id == 0:
-        summary_explanation = (
-            "Решение модели связано с преобладанием отрицательных факторов, "
-            "включая слабую доходность, повышенный риск или существенную просадку."
-        )
-    elif class_id == 1:
-        summary_explanation = (
-            "Решение модели связано с недостаточно выраженными положительными сигналами "
-            "и наличием факторов, ограничивающих инвестиционную привлекательность."
-        )
-    elif class_id == 2:
-        summary_explanation = (
-            "Решение модели связано с умеренно положительным сочетанием доходности и риска, "
-            "однако без ярко выраженного сильного сигнала."
-        )
-    elif class_id == 3:
-        summary_explanation = (
-            "Решение модели связано с преобладанием положительных факторов: "
-            "устойчивой динамикой, приемлемым риском и благоприятным положением цены."
-        )
-    else:
-        summary_explanation = "Недостаточно данных для интерпретации решения модели."
-
-    return {
-        "positive_factors": positive_factors,
-        "negative_factors": negative_factors,
-        "summary_explanation": summary_explanation,
-    }
 
 def validate_ticker(ticker: str) -> str:
     ticker = ticker.upper()
@@ -310,17 +218,86 @@ def validate_ticker(ticker: str) -> str:
 def generate_verification_code() -> str:
     return str(random.randint(100000, 999999))
 
+def explain_by_features(features: dict, class_id: int) -> dict:
+    positive_factors = []
+    negative_factors = []
 
-def get_or_create_user_by_phone(db, phone: str) -> User:
-    user = db.query(User).filter(User.phone == phone).first()
-    if user:
-        return user
+    return_30d = features.get("return_30d", 0)
+    return_90d = features.get("return_90d", 0)
+    volatility_30d = features.get("volatility_30d", 0)
+    price_to_ma30 = features.get("price_to_ma30", 1)
+    price_to_ma90 = features.get("price_to_ma90", 1)
+    max_drawdown_90d = features.get("max_drawdown_90d", 0)
+    sharpe_like_30d = features.get("sharpe_like_30d", 0)
 
-    user = User(phone=phone)
-    db.add(user)
-    db.commit()
-    db.refresh(user)
-    return user
+    # 📈 Доходность
+    if return_30d > 0.08:
+        positive_factors.append("Высокая положительная доходность за 30 дней")
+    elif return_30d > 0:
+        positive_factors.append("Умеренно положительная доходность за 30 дней")
+    elif return_30d < -0.08:
+        negative_factors.append("Сильная отрицательная доходность за 30 дней")
+    elif return_30d < 0:
+        negative_factors.append("Отрицательная доходность за 30 дней")
+
+    if return_90d > 0.12:
+        positive_factors.append("Положительная динамика за 90 дней")
+    elif return_90d < 0:
+        negative_factors.append("Отрицательная динамика за 90 дней")
+
+    # 📉 Волатильность
+    if volatility_30d > 0.05:
+        negative_factors.append("Высокая волатильность (повышенный риск)")
+    elif volatility_30d > 0.03:
+        negative_factors.append("Умеренная волатильность")
+    else:
+        positive_factors.append("Низкая волатильность")
+
+    # 📊 Скользящие средние
+    if price_to_ma30 > 1:
+        positive_factors.append("Цена выше 30-дневной средней")
+    else:
+        negative_factors.append("Цена ниже 30-дневной средней")
+
+    if price_to_ma90 > 1:
+        positive_factors.append("Цена выше 90-дневной средней")
+    else:
+        negative_factors.append("Цена ниже 90-дневной средней")
+
+    # 📉 Просадка
+    if max_drawdown_90d < -0.15:
+        negative_factors.append("Сильная просадка за 90 дней")
+    elif max_drawdown_90d < -0.08:
+        negative_factors.append("Умеренная просадка")
+    else:
+        positive_factors.append("Отсутствие значительной просадки")
+
+    # 📊 Sharpe
+    if sharpe_like_30d > 1:
+        positive_factors.append("Хорошее соотношение доходности и риска")
+    elif sharpe_like_30d > 0:
+        positive_factors.append("Умеренное соотношение доходности и риска")
+    else:
+        negative_factors.append("Неблагоприятное соотношение доходности и риска")
+
+    # 🧠 Итог
+    if class_id == 0:
+        summary_explanation = "Преобладают негативные факторы и высокий риск."
+    elif class_id == 1:
+        summary_explanation = "Инвестиционная привлекательность низкая."
+    elif class_id == 2:
+        summary_explanation = "Баланс риска и доходности."
+    elif class_id == 3:
+        summary_explanation = "Высокая инвестиционная привлекательность."
+    else:
+        summary_explanation = "Недостаточно данных."
+
+    return {
+        "positive_factors": positive_factors,
+        "negative_factors": negative_factors,
+        "summary_explanation": summary_explanation,
+    }
+
 
 def fetch_moex_candles(ticker: str, days_back: int = DAYS_BACK):
     today = datetime.today().date()
@@ -499,11 +476,13 @@ def predict_by_features(features: dict) -> dict:
     prediction = int(model.predict(input_df)[0])
     probabilities = model.predict_proba(input_df)[0]
     confidence = float(probabilities[prediction])
+
     feature_details = explain_by_features(features, prediction)
 
     return {
         "class_id": prediction,
         "category": decode_class(prediction),
+        "signal_level": get_signal_level(prediction),
         "recommendation": get_recommendation(prediction),
         "explanation": get_explanation(prediction),
         "summary_explanation": feature_details["summary_explanation"],
@@ -513,11 +492,8 @@ def predict_by_features(features: dict) -> dict:
         "probabilities": {
             str(class_id): round(float(prob), 4)
             for class_id, prob in zip(model.classes_, probabilities)
-        }
+        },
     }
-    
-    prediction = model.predict(input_df)[0]
-    return int(prediction)
 
 
 @app.get("/")
@@ -554,7 +530,7 @@ def register(payload: RegisterRequest):
         db.add(user)
         db.commit()
         db.refresh(user)
-
+        from backend.email_service import send_registration_email, send_reset_code_email
         return {
             "message": "Пользователь зарегистрирован",
             "user_id": user.id,
@@ -691,6 +667,25 @@ def get_me(current_user: User = Depends(get_current_user)):
         "last_login_at": current_user.last_login_at.isoformat() if current_user.last_login_at else None,
     }
 
+@app.put("/portfolios/{portfolio_id}")
+def update_portfolio(portfolio_id: int, payload: UpdatePortfolioRequest, current_user: User = Depends(get_current_user)):
+    db = SessionLocal()
+    try:
+        portfolio = db.query(Portfolio).filter(
+            Portfolio.id == portfolio_id,
+            Portfolio.user_id == current_user.id
+        ).first()
+
+        if not portfolio:
+            raise HTTPException(status_code=404, detail="Портфель не найден")
+
+        portfolio.name = payload.name
+        db.commit()
+
+        return {"message": "Портфель обновлён"}
+    finally:
+        db.close() 
+
 @app.post("/portfolios")
 def create_portfolio(
     payload: CreatePortfolioRequest,
@@ -732,24 +727,7 @@ def get_portfolios(current_user: User = Depends(get_current_user)):
     finally:
         db.close()
 
-@app.delete("/portfolios/{portfolio_id}")
-def delete_portfolio(portfolio_id: int, current_user: User = Depends(get_current_user)):
-    db = SessionLocal()
-    try:
-        portfolio = db.query(Portfolio).filter(
-            Portfolio.id == portfolio_id,
-            Portfolio.user_id == current_user.id
-        ).first()
 
-        if not portfolio:
-            raise HTTPException(status_code=404, detail="Портфель не найден")
-
-        db.delete(portfolio)
-        db.commit()
-
-        return {"message": "Портфель удалён"}
-    finally:
-        db.close()
 
 @app.post("/portfolios/{portfolio_id}/assets")
 def add_asset_to_portfolio(
@@ -821,6 +799,8 @@ def get_portfolio(
     finally:
         db.close()
 
+
+
 @app.get("/portfolios/{portfolio_id}")
 def get_portfolio(
     portfolio_id: int,
@@ -862,7 +842,119 @@ def refresh_data_by_ticker(ticker: str):
         "message": f"Данные по {ticker} обновлены",
         "result": result,
     }
+@app.get("/portfolios/{portfolio_id}/analyze")
+def analyze_portfolio(
+    portfolio_id: int,
+    current_user: User = Depends(get_current_user)
+):
+    db = SessionLocal()
+    try:
+        portfolio = (
+            db.query(Portfolio)
+            .filter(
+                Portfolio.id == portfolio_id,
+                Portfolio.user_id == current_user.id
+            )
+            .first()
+        )
 
+        if not portfolio:
+            raise HTTPException(status_code=404, detail="Портфель не найден")
+
+        if not portfolio.assets:
+            raise HTTPException(status_code=400, detail="Портфель пустой")
+
+        results = []
+
+        for asset in portfolio.assets:
+            try:
+                ticker = validate_ticker(asset.ticker)
+                features = calculate_features_from_csv(ticker)
+                prediction_result = predict_by_features(features)
+
+                results.append(
+                    {
+                        "ticker": ticker,
+                        "weight": asset.weight,
+                        "class_id": prediction_result["class_id"],
+                        "category": prediction_result["category"],
+                        "signal_level": prediction_result["signal_level"],
+                        "recommendation": prediction_result["recommendation"],
+                        "explanation": prediction_result["explanation"],
+                        "summary_explanation": prediction_result["summary_explanation"],
+                        "positive_factors": prediction_result["positive_factors"],
+                        "negative_factors": prediction_result["negative_factors"],
+                        "confidence": prediction_result["confidence"],
+                        "probabilities": prediction_result["probabilities"],
+                    }
+                )
+
+            except Exception as e:
+                results.append(
+                    {
+                        "ticker": asset.ticker,
+                        "weight": asset.weight,
+                        "error": str(e),
+                    }
+                )
+
+        valid_results = [r for r in results if "class_id" in r]
+
+        if not valid_results:
+            raise HTTPException(
+                status_code=400,
+                detail="Не удалось проанализировать ни одну акцию из портфеля"
+            )
+
+        total_assets = len(valid_results)
+        high_risk = sum(1 for r in valid_results if r["class_id"] == 0)
+        low_attr = sum(1 for r in valid_results if r["class_id"] == 1)
+        moderate_attr = sum(1 for r in valid_results if r["class_id"] == 2)
+        high_attr = sum(1 for r in valid_results if r["class_id"] == 3)
+
+        avg_confidence = round(
+            sum(r["confidence"] for r in valid_results) / total_assets,
+            4
+        )
+
+        if high_attr >= max(high_risk, low_attr, moderate_attr):
+            portfolio_recommendation = (
+                "Портфель в целом демонстрирует высокий инвестиционный потенциал: "
+                "в нём преобладают бумаги с положительными характеристиками."
+            )
+        elif high_risk >= max(low_attr, moderate_attr, high_attr):
+            portfolio_recommendation = (
+                "Портфель характеризуется повышенным уровнем риска: "
+                "значительная часть активов имеет неблагоприятные параметры."
+            )
+        elif moderate_attr >= max(high_risk, low_attr, high_attr):
+            portfolio_recommendation = (
+                "Портфель выглядит умеренно сбалансированным: "
+                "в нём преобладают активы со средним уровнем инвестиционной привлекательности."
+            )
+        else:
+            portfolio_recommendation = (
+                "Портфель требует дополнительного анализа: "
+                "выраженного положительного сигнала по составу не наблюдается."
+            )
+
+        return {
+            "portfolio_id": portfolio.id,
+            "portfolio_name": portfolio.name,
+            "summary": {
+                "total_assets": total_assets,
+                "high_risk_count": high_risk,
+                "low_attractiveness_count": low_attr,
+                "moderate_attractiveness_count": moderate_attr,
+                "high_attractiveness_count": high_attr,
+                "average_confidence": avg_confidence,
+                "portfolio_recommendation": portfolio_recommendation,
+            },
+            "results": results,
+        }
+
+    finally:
+        db.close()
 
 @app.post("/refresh-data")
 def refresh_all_data():
@@ -947,27 +1039,9 @@ def predict(features: StockFeatures):
         **prediction_result,
     }
 
-@app.post("/predict")
-def predict(features: StockFeatures):
-    features_dict = {
-        "return_7d": features.return_7d,
-        "return_14d": features.return_14d,
-        "return_30d": features.return_30d,
-        "return_90d": features.return_90d,
-        "volatility_30d": features.volatility_30d,
-        "price_to_ma30": features.price_to_ma30,
-        "price_to_ma90": features.price_to_ma90,
-        "avg_volume_30d": features.avg_volume_30d,
-        "max_drawdown_90d": features.max_drawdown_90d,
-        "sharpe_like_30d": features.sharpe_like_30d,
-    }
 
-    prediction_result = predict_by_features(features_dict)
 
-    return {
-        "features": features_dict,
-        **prediction_result,
-    }
+   
 
 @app.get("/my-predictions")
 def get_my_predictions(current_user: User = Depends(get_current_user)):
@@ -980,18 +1054,24 @@ def get_my_predictions(current_user: User = Depends(get_current_user)):
             .all()
         )
 
-        return [
-            {
-                "ticker": p.ticker,
-                "class_id": p.class_id,
-                "category": p.category,
-                "signal_level": p.signal_level,
-                "recommendation": p.recommendation,
-                "confidence": p.confidence,
-                "created_at": p.created_at.isoformat(),
-            }
-            for p in predictions
-        ]
+        return {
+            "user_id": current_user.id,
+            "username": current_user.username,
+            "count": len(predictions),
+            "predictions": [
+                {
+                    "prediction_id": p.id,
+                    "ticker": p.ticker,
+                    "class_id": p.class_id,
+                    "category": p.category,
+                    "signal_level": p.signal_level,
+                    "recommendation": p.recommendation,
+                    "confidence": p.confidence,
+                    "created_at": p.created_at.isoformat() if p.created_at else None,
+                }
+                for p in predictions
+            ],
+        }
     finally:
         db.close()
 
@@ -1040,16 +1120,19 @@ def predict_from_ticker(
         )
         db.add(prediction)
         db.commit()
+        db.refresh(prediction)
+
+        return {
+            "prediction_id": prediction.id,
+            "user_id": current_user.id,
+            "ticker": ticker,
+            "features": features,
+            **prediction_result,
+        }
     finally:
         db.close()
 
-    return {
-        "ticker": ticker,
-        "features": features,
-        **prediction_result,
-    }
-
 @app.get("/test-email")
-def test_email():
-    return send_reset_code_email("lumiiere@mail.ru", "123456")
+def test_email(email: str):
+    return send_reset_code_email(email, "123456")
 
